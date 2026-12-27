@@ -85,6 +85,7 @@ pub async fn router(
   let cors_layer = middlewares::cors_layer(&cfg.cors_allow_origin, cfg.cors_max_age_secs);
 
   let concurrency = Arc::new(Semaphore::new(cfg.max_concurrent_requests));
+  let transforms = Arc::new(Semaphore::new(cfg.max_concurrent_transforms));
 
   let fallback = FallbackImage::load(&cfg).await;
 
@@ -95,6 +96,7 @@ pub async fn router(
     fetcher,
     http_fetcher,
     concurrency,
+    transforms,
     metrics,
     fallback,
   };

@@ -339,6 +339,7 @@ mod concurrency_tests {
       cors_allow_origin: vec!["*".to_string()],
       cors_max_age_secs: 600,
       max_concurrent_requests: permits,
+      max_concurrent_transforms: 4,
       input_disallow: std::collections::HashSet::new(),
       output_disallow: std::collections::HashSet::new(),
       transform_disallow: std::collections::HashSet::new(),
@@ -365,6 +366,7 @@ mod concurrency_tests {
       fetcher: http.clone(),
       http_fetcher: http,
       concurrency: Arc::new(Semaphore::new(permits)),
+      transforms: Arc::new(Semaphore::new(4)),
       cfg,
       metrics,
       fallback: None,
@@ -612,6 +614,52 @@ mod concurrency_tests {
       .unwrap();
     let _ = app.oneshot(req).await.unwrap();
     assert_eq!(sem.available_permits(), 1);
+  }
+
+  #[tokio::test]
+  async fn test_transform_waits_for_its_turn_and_the_cache_does_not() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+      .write_to(&mut png, image::ImageFormat::Png)
+      .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+      .respond_with(
+        ResponseTemplate::new(200)
+          .set_body_bytes(png.into_inner())
+          .insert_header("content-type", "image/png"),
+      )
+      .mount(&server)
+      .await;
+
+    let transforms = Arc::new(Semaphore::new(1));
+    let app = crate::modules::router(AppState {
+      transforms: transforms.clone(),
+      ..make_state(256)
+    });
+    let get = |width: u32| {
+      let uri = format!(
+        "/proxy?w={width}&url={}",
+        urlencoding::encode(&server.uri())
+      );
+      let req = axum::http::Request::builder()
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+      app.clone().oneshot(req)
+    };
+    assert_eq!(get(2).await.unwrap().status(), StatusCode::OK);
+
+    let busy = transforms.acquire().await.unwrap();
+    let mut waiting = tokio::spawn(get(3));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut waiting).await;
+    assert!(early.is_err(), "a transform starts only with a free slot");
+    assert_eq!(get(2).await.unwrap().status(), StatusCode::OK);
+
+    drop(busy);
+    assert_eq!(waiting.await.unwrap().unwrap().status(), StatusCode::OK);
   }
 
   #[tokio::test]

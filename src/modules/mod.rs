@@ -23,6 +23,7 @@ pub struct AppState {
   pub fetcher: Arc<dyn Fetchable>,
   pub http_fetcher: Arc<crate::modules::proxy::sources::http::HttpFetcher>,
   pub concurrency: Arc<Semaphore>,
+  pub transforms: Arc<Semaphore>,
   pub metrics: Arc<Metrics>,
   pub fallback: Option<Arc<FallbackImage>>,
 }

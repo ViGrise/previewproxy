@@ -51,6 +51,8 @@ pub struct Configuration {
   pub cors_max_age_secs: u64,
   // Concurrency
   pub max_concurrent_requests: usize,
+  /// Images processed at the same time; further ones wait for their turn.
+  pub max_concurrent_transforms: usize,
   // Prometheus
   pub prometheus_bind: Option<SocketAddr>,
   pub prometheus_namespace: String,
@@ -271,6 +273,12 @@ impl Configuration {
     if max_concurrent_requests == 0 {
       panic!("MAX_CONCURRENT_REQUESTS must be > 0");
     }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let max_concurrent_transforms =
+      env_var_u64("PP_MAX_CONCURRENT_TRANSFORMS", cores as u64) as usize;
+    if max_concurrent_transforms == 0 {
+      panic!("MAX_CONCURRENT_TRANSFORMS must be > 0");
+    }
 
     let cfg = Arc::new(Configuration {
       env,
@@ -291,7 +299,7 @@ impl Configuration {
       cache_memory_ttl_secs: env_var_u64("PP_CACHE_MEMORY_TTL_SECS", 3600),
       cache_dir: std::env::var("PP_CACHE_DIR").unwrap_or_else(|_| "/tmp/previewproxy".to_string()),
       cache_disk_ttl_secs: env_var_u64("PP_CACHE_DISK_TTL_SECS", 86400),
-      cache_disk_max_mb: env_var_opt("PP_CACHE_DISK_MAX_MB").and_then(|v| v.parse().ok()),
+      cache_disk_max_mb: Some(env_var_u64("PP_CACHE_DISK_MAX_MB", 10_240)).filter(|mb| *mb > 0),
       cache_cleanup_interval_secs: env_var_u64("PP_CACHE_CLEANUP_INTERVAL_SECS", 600),
       s3_enabled: env_var_bool("PP_S3_ENABLED"),
       s3_bucket: env_var_opt("PP_S3_BUCKET"),
@@ -325,6 +333,7 @@ impl Configuration {
         .collect(),
       cors_max_age_secs: env_var_u64("PP_CORS_MAX_AGE_SECS", 600),
       max_concurrent_requests,
+      max_concurrent_transforms,
       prometheus_bind: env_var_opt("PP_PROMETHEUS_BIND").and_then(|v| {
         v.parse::<SocketAddr>().ok().or_else(|| {
           // support bare ":9464" form
@@ -477,6 +486,7 @@ impl std::fmt::Debug for Configuration {
       .field("cors_allow_origin", &self.cors_allow_origin)
       .field("cors_max_age_secs", &self.cors_max_age_secs)
       .field("max_concurrent_requests", &self.max_concurrent_requests)
+      .field("max_concurrent_transforms", &self.max_concurrent_transforms)
       .field("input_disallow", &{
         let mut v: Vec<_> = self
           .input_disallow
@@ -566,6 +576,23 @@ mod tests {
     assert!(!cfg.local_enabled);
     assert!(cfg.local_base_dir.is_none());
     assert_eq!(cfg.max_concurrent_requests, 256);
+  }
+
+  #[test]
+  fn test_disk_cache_limit_is_on_unless_zero() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let limit = |value: Option<&str>| {
+      unsafe {
+        match value {
+          Some(value) => std::env::set_var("PP_CACHE_DISK_MAX_MB", value),
+          None => std::env::remove_var("PP_CACHE_DISK_MAX_MB"),
+        }
+      }
+      super::Configuration::new().cache_disk_max_mb
+    };
+    let limits = [None, Some(""), Some("500"), Some("0")].map(limit);
+    unsafe { std::env::remove_var("PP_CACHE_DISK_MAX_MB") };
+    assert_eq!(limits, [Some(10_240), Some(10_240), Some(500), None]);
   }
 
   #[test]
