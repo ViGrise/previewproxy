@@ -36,9 +36,39 @@ jobs:
       - name: Run tests
         run: cargo test
 
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install cargo-deny
+        env:
+          CARGO_DENY_VERSION: 0.20.2
+          CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+        run: |
+          archive="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/$archive.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$archive.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/$archive.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/$archive/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+
+      - name: Check licenses, bans and dependency sources
+        run: cargo deny --locked --config .config/deny.toml check licenses sources bans
+
+      - name: Check that each advisory has a tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/advisories.sh
+
   build-binaries:
     name: Build - ${{ matrix.target }}
-    needs: test
+    needs: [test, dependencies]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     strategy:
@@ -144,7 +174,7 @@ jobs:
 
   docker-build:
     name: Docker - ${{ matrix.platform }}
-    needs: test
+    needs: [test, dependencies]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -178,6 +208,23 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+
+      # The runtime stage always rebuilds, so its OS packages include current security updates.
+      - name: Build the image for the scan
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          tags: previewproxy:check
+          load: true
+          no-cache-filters: runtime
+          cache-from: type=gha,scope=${{ matrix.platform }}
+
+      - name: Scan the image for fixable high and critical vulnerabilities
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.76.0 image --ignore-unfixed --severity HIGH,CRITICAL \
+            --exit-code 1 previewproxy:check
 
       - name: Build and push by digest
         id: build
