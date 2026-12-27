@@ -56,6 +56,8 @@ bytemuck = { version = "1", features = ["derive"] }
 resvg = "0.48"
 psd = "0.3"
 jixel = "0.6"
+jxl-oxide = { version = "0.12", default-features = false, features = ["image"] }
+webp = { version = "0.3", default-features = false }
 libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
 pdfium-render = "0.9.4"
 tempfile = "3"

@@ -23,12 +23,20 @@ pub fn encode_with_background(
   background: [u8; 3],
 ) -> Result<(Vec<u8>, String), ProxyError> {
   let (fmt, content_type) = match format {
-    "webp" => (ImageFormat::WebP, "image/webp"),
     "png" => (ImageFormat::Png, "image/png"),
     "gif" => (ImageFormat::Gif, "image/gif"),
     "bmp" => (ImageFormat::Bmp, "image/bmp"),
     "tiff" => (ImageFormat::Tiff, "image/tiff"),
     "ico" => (ImageFormat::Ico, "image/x-icon"),
+    "webp" => {
+      let bytes = encode_webp(&img, quality)?;
+      tracing::debug!(
+        format = "webp",
+        output_bytes = bytes.len(),
+        "encode: op applied"
+      );
+      return Ok((bytes, "image/webp".to_string()));
+    }
     "avif" => {
       let rgba = img.to_rgba8();
       let (width, height) = rgba.dimensions();
@@ -92,6 +100,32 @@ pub fn encode_with_background(
   let out = buf.into_inner();
   tracing::debug!(format, output_bytes = out.len(), "encode: op applied");
   Ok((out, content_type.to_string()))
+}
+
+/// Encodes to WebP with loss, or without any loss at quality 100.
+fn encode_webp(img: &DynamicImage, quality: u32) -> Result<Vec<u8>, ProxyError> {
+  let quality = quality.clamp(1, 100);
+  let encode = |encoder: webp::Encoder| {
+    encoder
+      .encode_simple(quality == 100, quality as f32)
+      .map(|encoded| encoded.to_vec())
+      .map_err(|e| ProxyError::InternalError(format!("webp: {e:?}")))
+  };
+  if alpha::has_transparency(img) {
+    let rgba = img.to_rgba8();
+    encode(webp::Encoder::from_rgba(
+      rgba.as_raw(),
+      rgba.width(),
+      rgba.height(),
+    ))
+  } else {
+    let rgb = img.to_rgb8();
+    encode(webp::Encoder::from_rgb(
+      rgb.as_raw(),
+      rgb.width(),
+      rgb.height(),
+    ))
+  }
 }
 
 #[cfg(test)]
@@ -169,6 +203,37 @@ mod tests {
       let wave = ((x * x + y * 7) % 251) as u8;
       image::Rgb([wave, wave.wrapping_mul(3), (x + y) as u8])
     }))
+  }
+
+  #[test]
+  fn test_webp_quality_changes_the_size() {
+    let size = |quality| encode(detailed_image(), "webp", quality).unwrap().0.len();
+    assert!(size(40) * 3 < size(95) * 2);
+  }
+
+  #[test]
+  fn test_webp_at_quality_100_has_no_loss() {
+    let img = detailed_image();
+    let (bytes, _) = encode(img.clone(), "webp", 100).unwrap();
+    assert_eq!(
+      image::load_from_memory(&bytes).unwrap().to_rgb8(),
+      img.to_rgb8()
+    );
+  }
+
+  #[test]
+  fn test_webp_and_jxl_keep_transparency() {
+    let mut img = image::RgbaImage::from_pixel(31, 17, image::Rgba([200, 40, 40, 255]));
+    img.put_pixel(3, 5, image::Rgba([0, 0, 0, 0]));
+    for (format, mime) in [("webp", "image/webp"), ("jxl", "image/jxl")] {
+      let (bytes, _) = encode(img.clone().into(), format, 85).unwrap();
+      let decoded = crate::modules::transform::ops::decode::dispatch(mime, &bytes)
+        .unwrap()
+        .to_rgba8();
+      assert_eq!(decoded.dimensions(), (31, 17), "{format}");
+      assert_eq!(decoded.get_pixel(3, 5)[3], 0, "{format}");
+      assert_eq!(decoded.get_pixel(20, 10)[3], 255, "{format}");
+    }
   }
 
   #[test]
