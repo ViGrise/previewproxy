@@ -463,6 +463,40 @@ mod concurrency_tests {
   }
 
   #[tokio::test]
+  async fn test_changed_encrypted_url_always_gets_the_same_answer() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use http_body_util::BodyExt;
+
+    let key = b"01234567890123456789012345678901".to_vec();
+    let blob =
+      crate::modules::security::encryption::encrypt(&key, "https://example.com/a.png").unwrap();
+    let raw = URL_SAFE_NO_PAD.decode(&blob).unwrap();
+    let base = make_state_with_enc_key(256, Some(key));
+    let mut cfg = (*base.cfg).clone();
+    cfg.hmac_key = Some("secret".to_string());
+    let app = crate::modules::router(AppState {
+      cfg: Arc::new(cfg),
+      ..base
+    });
+
+    let mut answers = std::collections::HashSet::new();
+    for position in 0..raw.len() {
+      for bit in 0..8 {
+        let mut changed = raw.clone();
+        changed[position] ^= 1 << bit;
+        let req = axum::http::Request::builder()
+          .uri(format!("/enc/{}", URL_SAFE_NO_PAD.encode(changed)))
+          .body(axum::body::Body::empty())
+          .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        answers.insert((status, resp.into_body().collect().await.unwrap().to_bytes()));
+      }
+    }
+    assert_eq!(answers.len(), 1, "{answers:?}");
+  }
+
+  #[tokio::test]
   async fn test_query_enc_flag_no_key_returns_400() {
     let state = make_state_with_enc_key(256, None);
     let app = crate::modules::router(state);

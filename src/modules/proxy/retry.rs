@@ -41,7 +41,6 @@ impl Fetchable for RetryFetcher {
         Ok(result) => return Ok(result),
         Err(e) if e.is_connection_error() => {
           tracing::warn!(
-            url = url,
             attempt = attempt,
             error = %e,
             "fetch failed with connection error, retrying"

@@ -49,20 +49,15 @@ pub fn encode_with_background(
       return Ok((avif_bytes, "image/avif".to_string()));
     }
     "jxl" => {
-      use jpegxl_rs::{encode::EncoderFrame, encoder_builder};
       let rgba = img.to_rgba8();
       let (width, height) = rgba.dimensions();
-      tracing::trace!("Encoding image to JPEG XL format using jpegxl_rs");
-      let mut encoder = encoder_builder()
-        .has_alpha(true)
-        .build()
-        .map_err(|e| ProxyError::InternalError(e.to_string()))?;
-      let frame = EncoderFrame::new(rgba.as_raw()).num_channels(4);
-      tracing::trace!("Encoding frame to JPEG XL format");
-      let result = encoder
-        .encode_frame::<u8, u8>(&frame, width, height)
-        .map_err(|e| ProxyError::InternalError(e.to_string()))?;
-      let jxl_bytes = result.to_vec();
+      tracing::trace!("Encoding image to JPEG XL format using jixel");
+      let config = jixel::EncodeConfig::default()
+        .with_quality(quality.clamp(1, 100) as f32)
+        .with_num_threads(1);
+      let jxl_bytes =
+        jixel::encode_image_with_alpha(rgba.as_raw(), width as usize, height as usize, &config)
+          .map_err(|e| ProxyError::InternalError(e.to_string()))?;
       tracing::debug!(
         format = "jxl",
         output_bytes = jxl_bytes.len(),
@@ -166,6 +161,20 @@ mod tests {
     let (bytes, ct) = encode(img, "jxl", 85).unwrap();
     assert_eq!(ct, "image/jxl");
     assert!(!bytes.is_empty());
+  }
+
+  /// A picture with enough detail for the quality to change its size.
+  fn detailed_image() -> DynamicImage {
+    DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 96, |x, y| {
+      let wave = ((x * x + y * 7) % 251) as u8;
+      image::Rgb([wave, wave.wrapping_mul(3), (x + y) as u8])
+    }))
+  }
+
+  #[test]
+  fn test_jxl_quality_changes_the_size() {
+    let size = |quality| encode(detailed_image(), "jxl", quality).unwrap().0.len();
+    assert!(size(40) * 3 < size(95) * 2);
   }
 
   fn transparent_pixel_image() -> DynamicImage {

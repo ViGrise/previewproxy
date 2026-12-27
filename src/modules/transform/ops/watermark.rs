@@ -1,4 +1,5 @@
 use crate::common::errors::ProxyError;
+use crate::modules::proxy::dto::params::MAX_DIMENSION;
 use ab_glyph::{Font, FontArc, PxScale, point};
 use image::{DynamicImage, RgbaImage, imageops};
 
@@ -135,22 +136,21 @@ fn apply_image_watermark(
   let base_h = base.height();
 
   tracing::trace!("Decoding watermark image data");
-  let wm_src = image::ImageReader::new(std::io::Cursor::new(bytes))
+  let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
     .with_guessed_format()
-    .map_err(|e| ProxyError::InternalError(e.to_string()))?
+    .map_err(|e| ProxyError::InternalError(e.to_string()))?;
+  reader.limits(super::decode::image_limits());
+  let wm_src = reader
     .decode()
     .map_err(|e| ProxyError::InternalError(e.to_string()))?;
 
   // Scale watermark
-  let (wm_w, wm_h) = if scale > 0.0 {
+  let wm_resized = if scale > 0.0 {
     let target_w = ((base_w as f32) * scale).max(1.0) as u32;
-    let ratio = target_w as f32 / wm_src.width() as f32;
-    let target_h = ((wm_src.height() as f32) * ratio).max(1.0) as u32;
-    (target_w, target_h)
+    super::resize::resize(wm_src, Some(target_w), None, "contain")?
   } else {
-    (wm_src.width(), wm_src.height())
+    wm_src
   };
-  let wm_resized = wm_src.resize(wm_w, wm_h, imageops::FilterType::Lanczos3);
   let mut wm_rgba = wm_resized.to_rgba8();
   apply_opacity(&mut wm_rgba, placement.opacity);
 
@@ -199,7 +199,7 @@ fn tile_watermark(base: &mut RgbaImage, wm: &RgbaImage, x_spacing: i32, y_spacin
 
 pub fn parse_hex_color(hex: &str) -> Result<[u8; 4], ProxyError> {
   let hex = hex.trim_start_matches('#');
-  if hex.len() != 6 {
+  if hex.len() != 6 || !hex.is_ascii() {
     return Err(ProxyError::InvalidParams(format!(
       "invalid wmt_color: {hex}"
     )));
@@ -259,7 +259,13 @@ fn load_font(font_name: &str) -> Result<FontArc, ProxyError> {
 // Text rendering
 // ---------------------------------------------------------------------------
 
-fn render_text_image(text: &str, font: &FontArc, scale: PxScale, color: [u8; 4]) -> RgbaImage {
+/// Draws `text` on one transparent line; a line wider than any output image is an error.
+fn render_text_image(
+  text: &str,
+  font: &FontArc,
+  scale: PxScale,
+  color: [u8; 4],
+) -> Result<RgbaImage, ProxyError> {
   use ab_glyph::ScaleFont;
   let scaled = font.as_scaled(scale);
   let ascent = scaled.ascent();
@@ -277,7 +283,10 @@ fn render_text_image(text: &str, font: &FontArc, scale: PxScale, color: [u8; 4])
     prev_gid = Some(gid);
   }
 
-  let img_w = (width.ceil() as u32 + 2).max(1);
+  let img_w = (width.ceil() as u32).saturating_add(2);
+  if img_w > MAX_DIMENSION {
+    return Err(ProxyError::InvalidParams("wmt is too long".to_string()));
+  }
   let img_h = (line_h + 2).max(1);
   let mut img = RgbaImage::new(img_w, img_h);
 
@@ -310,7 +319,7 @@ fn render_text_image(text: &str, font: &FontArc, scale: PxScale, color: [u8; 4])
     }
   }
 
-  img
+  Ok(img)
 }
 
 fn apply_text_watermark(
@@ -326,7 +335,7 @@ fn apply_text_watermark(
 
   let font = load_font(font_name)?;
   let scale = PxScale::from(size.max(1.0));
-  let mut text_img = render_text_image(text, &font, scale, color);
+  let mut text_img = render_text_image(text, &font, scale, color)?;
   apply_opacity(&mut text_img, placement.opacity);
 
   let mut base_rgba = base.to_rgba8();
@@ -610,5 +619,33 @@ mod tests {
   fn parse_hex_color_invalid_returns_err() {
     assert!(parse_hex_color("gg0000").is_err());
     assert!(parse_hex_color("fff").is_err());
+  }
+
+  #[test]
+  fn hex_color_of_six_bytes_outside_ascii_is_an_error() {
+    assert!(matches!(
+      parse_hex_color("\u{e9}\u{e9}\u{e9}"),
+      Err(ProxyError::InvalidParams(_))
+    ));
+  }
+
+  #[test]
+  fn text_wider_than_any_output_is_an_error() {
+    let spec = WatermarkSpec::Text {
+      text: "W".repeat(5000),
+      color: [0, 0, 0, 255],
+      size: 512.0,
+      font: "sans".to_string(),
+      placement: WatermarkPlacement {
+        opacity: 1.0,
+        pos: WmPosition::Center,
+        x: 0,
+        y: 0,
+      },
+    };
+    assert!(matches!(
+      apply_watermark_sync(DynamicImage::new_rgb8(8, 8), spec),
+      Err(ProxyError::InvalidParams(_))
+    ));
   }
 }

@@ -36,9 +36,39 @@ jobs:
       - name: Run tests
         run: cargo test
 
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install cargo-deny
+        env:
+          CARGO_DENY_VERSION: 0.20.2
+          CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+        run: |
+          archive="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/$archive.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$archive.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/$archive.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/$archive/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+
+      - name: Check licenses, bans and dependency sources
+        run: cargo deny --locked --config .config/deny.toml check licenses sources bans
+
+      - name: Check that each advisory has a tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/advisories.sh
+
   build-binaries:
     name: Build - ${{ matrix.target }}
-    needs: test
+    needs: [test, dependencies]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     strategy:
@@ -96,17 +126,16 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install pkg-config cmake nasm dav1d libheif
 
-      # The vcpkg preinstalled on windows-latest lags behind upstream, and
-      # jpegxl-sys needs libjxl >= 0.12. Pin vcpkg so the libraries come out the
-      # same on every run, whatever the runner image ships; bump the commit when
-      # a -sys crate needs newer libraries.
+      # The vcpkg preinstalled on windows-latest lags behind upstream. Pin vcpkg so
+      # the libraries come out the same on every run, whatever the runner image
+      # ships; bump the commit when a -sys crate needs newer libraries.
       - name: Install native dependencies (Windows)
         if: runner.os == 'Windows'
         env:
           VCPKG_COMMIT: eb2d3a3
         run: |
           # Stop at the first failing native command. Without this a failed
-          # fetch or checkout is ignored and the old libjxl gets installed.
+          # fetch or checkout is ignored and old libraries get installed.
           $PSNativeCommandUseErrorActionPreference = $true
           choco install pkgconfiglite -y
           if ((git -C C:/vcpkg rev-parse --is-shallow-repository) -eq 'true') {
@@ -116,16 +145,7 @@ jobs:
           }
           git -C C:/vcpkg checkout $env:VCPKG_COMMIT
           C:/vcpkg/bootstrap-vcpkg.bat -disableMetrics
-          vcpkg install dav1d libjxl libheif --triplet x64-windows-static-md
-
-          # libjxl.pc asks for jxl-static.lib, but the vcpkg port installs it as
-          # jxl.lib. Alias it so the linker finds it.
-          $lib = 'C:/vcpkg/installed/x64-windows-static-md/lib'
-          if (-not (Test-Path "$lib/jxl-static.lib")) {
-            Copy-Item "$lib/jxl.lib" "$lib/jxl-static.lib"
-          }
-          Get-Content "$lib/pkgconfig/libjxl.pc"
-          Get-ChildItem $lib -Filter 'jxl*.lib' | Select-Object Name
+          vcpkg install dav1d libheif --triplet x64-windows-static-md
 
       - name: Build
         env:
@@ -144,7 +164,7 @@ jobs:
 
   docker-build:
     name: Docker - ${{ matrix.platform }}
-    needs: test
+    needs: [test, dependencies]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -178,6 +198,23 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+
+      # The runtime stage always rebuilds, so its OS packages include current security updates.
+      - name: Build the image for the scan
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          tags: previewproxy:check
+          load: true
+          no-cache-filters: runtime
+          cache-from: type=gha,scope=${{ matrix.platform }}
+
+      - name: Scan the image for fixable high and critical vulnerabilities
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.76.0 image --ignore-unfixed --severity HIGH,CRITICAL \
+            --exit-code 1 previewproxy:check
 
       - name: Build and push by digest
         id: build
@@ -268,6 +305,10 @@ jobs:
           path: artifacts
           pattern: previewproxy-*
           merge-multiple: true
+
+      - name: List checksums
+        working-directory: artifacts
+        run: sha256sum previewproxy-* > SHA256SUMS
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

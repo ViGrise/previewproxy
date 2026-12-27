@@ -82,6 +82,7 @@ pub fn run(
     params.w.is_some() || params.h.is_some() || params.rotate.is_some() || params.flip.is_some();
 
   let mut out_frames: Vec<Frame> = Vec::new();
+  let mut out_allocated = 0u64;
   for (idx, frame) in frames.into_iter().enumerate() {
     let delay = frame.delay();
     let left = frame.left();
@@ -126,6 +127,14 @@ pub fn run(
       } else {
         out_frames.push(Frame::from_parts(frame.into_buffer(), left, top, delay));
       }
+    } else {
+      continue;
+    }
+    out_allocated += out_frames
+      .last()
+      .map_or(0, |frame| frame.buffer().as_raw().len() as u64);
+    if out_allocated > MAX_IMAGE_ALLOC {
+      return Err(ProxyError::SourceTooLarge);
     }
   }
 

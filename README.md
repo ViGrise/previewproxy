@@ -96,7 +96,7 @@ curl -s -o- https://raw.githubusercontent.com/ViGrise/previewproxy/main/install.
 wget -qO- https://raw.githubusercontent.com/ViGrise/previewproxy/main/install.sh | sudo -E bash
 ```
 
-Installs to `/usr/local/bin`. Override with env vars:
+Installs to `/usr/local/bin`. When the release publishes `SHA256SUMS`, the script checks the download against it. Override with env vars:
 
 | Var           | Default          | Description                |
 | ------------- | ---------------- | -------------------------- |
@@ -143,6 +143,8 @@ To be upgrade to latest version, you can rerun the installation script or use th
 previewproxy upgrade
 ```
 
+The command replaces the binary only when the download matches the checksum in the `SHA256SUMS` file of the release.
+
 ### CLI Reference
 
 Configuration is read from environment variables (`.env` file) or CLI flags - CLI flags take precedence. See [Environment Variables](https://platform.vigrise.com/docs/open-source-software/previewproxy/configuration/environment-variables) for full 
@@ -172,6 +174,8 @@ HMAC-SHA256(key, canonical_string)
 
 where `canonical_string` is alphabetically sorted `key=value` pairs (excluding `sig`) joined by `&`, followed by `:` and the decoded image URL. Encode the result as URL-safe base64 (no padding) and pass it as the `sig` parameter.
 
+In the values of `wm`, `wm_pos`, `wmt`, `wmt_color`, `wmt_font` and `bg`, percent-encode `%`, `&` and `:` (`%25`, `%26`, `%3A`) in the canonical string. Keep the `:` after the scheme of a `wm` URL. An encrypted source URL is signed in its decrypted form.
+
 ### CORS
 
 Set `PP_CORS_ALLOW_ORIGIN` to restrict which browser origins may access the proxy. Wildcards match a single subdomain label:
@@ -186,7 +190,7 @@ Leave as `*` (default) to allow any origin.
 
 Block specific input formats, output formats, or transforms via env vars. Each accepts a comma-separated list of tokens; unknown tokens are ignored with a warning.
 
-**Input formats** (`PP_INPUT_DISALLOW_LIST`) - reject requests whose source image matches a blocked format (returns 400):
+**Input formats** (`PP_INPUT_DISALLOW_LIST`) - reject requests whose source image matches a blocked format, by its `Content-Type` or by its content (returns 400):
 
 ```ini
 # Block video thumbnails and PDF inputs
@@ -213,15 +217,13 @@ PP_TRANSFORM_DISALLOW_LIST=watermark,gif_anim
 
 Tokens: `resize`, `rotate`, `flip`, `grayscale`, `brightness`, `contrast`, `blur`, `watermark`, `gif_anim`
 
-> **Note:** Input disallow checks are not applied to sources with no `Content-Type` header (e.g. S3 objects without metadata), as the format cannot be determined before fetching.
-
 ### SSRF Protection
 
-Private, loopback, link-local, and reserved IP ranges (RFC 1918, RFC 6598, IPv6 ULA) are always blocked. On redirects, each hop's resolved IP and host are re-validated before following, preventing bypass via open redirectors.
+Private, loopback, link-local, and reserved IP ranges (RFC 1918, RFC 6598, IPv6 ULA) are blocked, unless `PP_APP_ENV` is `development`. On redirects, each hop's resolved IP and host are re-validated before following, preventing bypass via open redirectors.
 
 ### Source URL Encryption
 
-Set `PP_SOURCE_URL_ENCRYPTION_KEY` to hide upstream origins from request logs and CDN traces. Encrypt URLs with AES-CBC before putting them in requests; previewproxy decrypts server-side before fetching.
+Set `PP_SOURCE_URL_ENCRYPTION_KEY` to hide upstream origins from request logs and CDN traces. Encrypt URLs with AES-CBC before putting them in requests; previewproxy decrypts server-side before fetching. Its own logs name such a source by its encrypted blob.
 
 **Configure the key** (hex-encoded, 32/48/64 hex chars for AES-128/192/256):
 
@@ -252,9 +254,9 @@ GET /proxy?url=<encrypted-blob>&enc=1&w=300&h=200
 
 The `enc` query flag (any value, or just its presence) signals that `url` is encrypted.
 
-> **Note:** The same source URL always produces the same encrypted blob (deterministic IV). This is intentional for CDN cache-hit compatibility. Rotate your key if you need to invalidate existing blobs.
+> **Note:** The same source URL always produces the same encrypted blob. The IV is the first 16 bytes of `HMAC-SHA256(key, url)`, which keeps CDN cache hits and lets previewproxy reject a blob that was changed or made with another IV. Rotate your key if you need to invalidate existing blobs.
 
-> **Recommended:** Use with `PP_HMAC_KEY` signing to prevent padding oracle attacks on encrypted URLs.
+> **Recommended:** Use with `PP_HMAC_KEY` signing, so that a client cannot change the transforms of an encrypted URL.
 
 ### URL Aliases
 
@@ -288,16 +290,15 @@ GET /proxy?url=mycdn:/photos/dog.jpg&w=300
 **Build-time native libs**
 
 - `libheif` - HEIF/HEIC image support
-- `libjxl` - JPEG XL support
-- `libdav1d` - AV1 decoder (used by libheif/libjxl)
+- `libdav1d` - AV1 decoder (used by libheif)
 - `pkg-config`, `cmake`, `nasm` - build toolchain
 
 ```shell
 # Ubuntu / Debian
-sudo apt install ffmpeg pkg-config cmake nasm libheif-dev libjxl-dev libdav1d-dev
+sudo apt install ffmpeg pkg-config cmake nasm libheif-dev libdav1d-dev
 
 # macOS
-brew install ffmpeg pkg-config cmake nasm libheif jpeg-xl dav1d
+brew install ffmpeg pkg-config cmake nasm libheif dav1d
 ```
 
 ### Commands

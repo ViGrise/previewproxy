@@ -1,13 +1,7 @@
 use crate::modules::cache::memory::CacheEntry;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::{
-  path::{Path, PathBuf},
-  sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-  },
-};
+use std::path::{Path, PathBuf};
 use tokio::fs;
 use tracing::debug;
 
@@ -29,27 +23,15 @@ struct Meta {
 /// Sharding by the first two hex characters of the SHA-256 key limits the
 /// number of files per directory. `ttl_secs = 0` means every entry is
 /// treated as immediately expired (effectively disabling disk caching).
-/// When `max_bytes` is set, `cleanup` evicts the oldest entries first until
-/// the total size falls below the limit.
+/// `cleanup` bounds the size of one or more of these caches together.
 pub struct DiskCache {
   dir: String,
   ttl_secs: u64,
-  max_bytes: Option<u64>,
-  /// Running total of live cache bytes, updated after each `cleanup` run.
-  pub total_bytes: Arc<AtomicU64>,
-  /// Unix timestamp of the `cleanup` scan that produced `total_bytes`.
-  pub total_bytes_as_of: Arc<AtomicU64>,
 }
 
 impl DiskCache {
-  pub fn new(dir: String, ttl_secs: u64, max_mb: Option<u64>) -> Self {
-    Self {
-      dir,
-      ttl_secs,
-      max_bytes: max_mb.map(|m| m * 1024 * 1024),
-      total_bytes: Arc::new(AtomicU64::new(0)),
-      total_bytes_as_of: Arc::new(AtomicU64::new(0)),
-    }
+  pub fn new(dir: String, ttl_secs: u64) -> Self {
+    Self { dir, ttl_secs }
   }
 
   fn shard_dir(&self, key: &str) -> PathBuf {
@@ -112,17 +94,15 @@ impl DiskCache {
     Ok(())
   }
 
+  /// Removes expired entries and returns the live ones.
   #[tracing::instrument(skip(self))]
-  pub async fn cleanup(&self) -> Result<u64> {
+  async fn scan(&self) -> Result<Vec<LiveEntry>> {
     let now = now_unix();
-    let mut total: u64 = 0;
+    let mut live = Vec::new();
     let dir_path = Path::new(&self.dir);
     if !dir_path.exists() {
-      return Ok(0);
+      return Ok(live);
     }
-
-    // Collect live entries: (created_at, bin_path, meta_path, bin_size)
-    let mut live: Vec<(u64, PathBuf, PathBuf, u64)> = Vec::new();
 
     let mut dir = fs::read_dir(dir_path).await?;
     while let Some(shard) = dir.next_entry().await? {
@@ -132,60 +112,70 @@ impl DiskCache {
       let mut shard_dir = fs::read_dir(shard.path()).await?;
       while let Some(f) = shard_dir.next_entry().await? {
         let name = f.file_name().into_string().unwrap_or_default();
-        if !name.ends_with(".meta") {
+        let Some(key) = name.strip_suffix(".meta") else {
+          continue;
+        };
+        let bin = shard.path().join(format!("{key}.bin"));
+        let Ok(meta_bytes) = fs::read(f.path()).await else {
+          continue;
+        };
+        let Ok(meta) = serde_json::from_slice::<Meta>(&meta_bytes) else {
+          continue;
+        };
+        let age = now.saturating_sub(meta.created_at);
+        let effective_ttl = meta.ttl_secs.unwrap_or(self.ttl_secs);
+        if effective_ttl == 0 || age >= effective_ttl {
+          debug!(key = %key, age_secs = age, ttl_secs = effective_ttl, "disk cleanup: evicting TTL-expired entry");
+          let _ = fs::remove_file(&bin).await;
+          let _ = fs::remove_file(f.path()).await;
           continue;
         }
-        let key = name.trim_end_matches(".meta");
-        let bin = shard.path().join(format!("{key}.bin"));
-        let meta_bytes = match fs::read(f.path()).await {
-          Ok(b) => b,
-          Err(_) => continue,
-        };
-        if let Ok(meta) = serde_json::from_slice::<Meta>(&meta_bytes) {
-          let age = now.saturating_sub(meta.created_at);
-          let effective_ttl = meta.ttl_secs.unwrap_or(self.ttl_secs);
-          let stale = if effective_ttl == 0 {
-            true
-          } else {
-            age >= effective_ttl
-          };
-          if stale {
-            debug!(key = %key, age_secs = age, ttl_secs = self.ttl_secs, "disk cleanup: evicting TTL-expired entry");
-            let _ = fs::remove_file(&bin).await;
-            let _ = fs::remove_file(f.path()).await;
-          } else {
-            let bin_size = fs::metadata(&bin).await.map(|m| m.len()).unwrap_or(0);
-            total += bin_size;
-            live.push((meta.created_at, bin, f.path().to_path_buf(), bin_size));
-          }
-        }
+        live.push(LiveEntry {
+          created_at: meta.created_at,
+          size: fs::metadata(&bin).await.map(|m| m.len()).unwrap_or(0),
+          bin,
+          meta: f.path(),
+        });
       }
     }
-
-    // Enforce max_bytes: evict oldest entries first until under the limit
-    if let Some(max) = self.max_bytes
-      && total > max
-    {
-      // Sort oldest first
-      live.sort_by_key(|(created_at, _, _, _)| *created_at);
-      for (_, bin, meta, size) in live {
-        if total <= max {
-          break;
-        }
-        debug!(path = %bin.display(), size_bytes = size, total_bytes = total, max_bytes = max, "disk cleanup: evicting oldest entry to enforce size limit");
-        let _ = fs::remove_file(&bin).await;
-        let _ = fs::remove_file(&meta).await;
-        total = total.saturating_sub(size);
-      }
-    }
-
-    self.total_bytes.store(total, Ordering::Relaxed);
-    self.total_bytes_as_of.store(now, Ordering::Relaxed);
-    Ok(total)
+    Ok(live)
   }
 }
 
-fn now_unix() -> u64 {
+struct LiveEntry {
+  created_at: u64,
+  bin: PathBuf,
+  meta: PathBuf,
+  size: u64,
+}
+
+/// Removes expired entries from all `caches`, then the oldest ones of them together until their total
+/// size fits `max_bytes`. Returns the size that is left.
+pub async fn cleanup(caches: &[&DiskCache], max_bytes: Option<u64>) -> Result<u64> {
+  let mut live = Vec::new();
+  for cache in caches {
+    live.extend(cache.scan().await?);
+  }
+  let mut total: u64 = live.iter().map(|entry| entry.size).sum();
+  let Some(max) = max_bytes.filter(|max| total > *max) else {
+    return Ok(total);
+  };
+  live.sort_by_key(|entry| entry.created_at);
+  // Goes a little below the limit, so the next few writes need no scan of their own.
+  let target = max / 10 * 9;
+  for entry in live {
+    if total <= target {
+      break;
+    }
+    debug!(path = %entry.bin.display(), size_bytes = entry.size, total_bytes = total, max_bytes = max, "disk cleanup: evicting oldest entry to enforce size limit");
+    let _ = fs::remove_file(&entry.bin).await;
+    let _ = fs::remove_file(&entry.meta).await;
+    total = total.saturating_sub(entry.size);
+  }
+  Ok(total)
+}
+
+pub(super) fn now_unix() -> u64 {
   std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .unwrap_or_default()
@@ -201,7 +191,7 @@ mod tests {
   #[tokio::test]
   async fn test_write_and_read() {
     let dir = TempDir::new().unwrap();
-    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 86400, None);
+    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 86400);
     let entry = CacheEntry {
       bytes: vec![1, 2, 3],
       content_type: "image/png".to_string(),
@@ -215,7 +205,7 @@ mod tests {
   #[tokio::test]
   async fn test_stale_returns_none() {
     let dir = TempDir::new().unwrap();
-    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 0, None); // 0s TTL = immediately stale
+    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 0); // 0s TTL = immediately stale
     let entry = CacheEntry {
       bytes: vec![1],
       content_type: "image/png".to_string(),
@@ -230,7 +220,7 @@ mod tests {
   #[tokio::test]
   async fn test_miss() {
     let dir = TempDir::new().unwrap();
-    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 86400, None);
+    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 86400);
     assert!(disk.get("nonexistent00").await.unwrap().is_none());
   }
 
@@ -238,7 +228,7 @@ mod tests {
   async fn test_per_entry_ttl_override() {
     let dir = TempDir::new().unwrap();
     // DiskCache default TTL = 1s, but entry stored with TTL = 86400s
-    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 1, None);
+    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 1);
     let entry = CacheEntry {
       bytes: vec![9, 8, 7],
       content_type: "image/png".to_string(),
@@ -257,7 +247,7 @@ mod tests {
   async fn test_per_entry_ttl_short() {
     let dir = TempDir::new().unwrap();
     // DiskCache default TTL = 86400s, but entry stored with TTL = 0s
-    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 86400, None);
+    let disk = DiskCache::new(dir.path().to_str().unwrap().to_string(), 86400);
     let entry = CacheEntry {
       bytes: vec![1],
       content_type: "image/png".to_string(),
@@ -270,5 +260,28 @@ mod tests {
       result.is_none(),
       "entry with TTL=0 should be expired immediately"
     );
+  }
+
+  #[tokio::test]
+  async fn test_cleanup_bounds_several_caches_together() {
+    let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let caches =
+      [&first, &second].map(|dir| DiskCache::new(dir.path().to_str().unwrap().to_string(), 86400));
+    for cache in &caches {
+      for key in ["aa01", "bb02", "cc03"] {
+        let entry = CacheEntry {
+          bytes: vec![0; 100],
+          content_type: "image/png".to_string(),
+        };
+        cache.set(key, entry, None).await.unwrap();
+      }
+    }
+    let left = cleanup(&[&caches[0], &caches[1]], Some(400)).await.unwrap();
+    assert!(left <= 400, "{left}");
+    let mut found = 0;
+    for cache in &caches {
+      found += cache.scan().await.unwrap().len() as u64 * 100;
+    }
+    assert_eq!(found, left);
   }
 }

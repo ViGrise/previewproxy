@@ -38,11 +38,36 @@ pub(crate) fn image_limits() -> image::Limits {
   limits
 }
 
+/// Applies the limits of `image_limits` to decoders that take none of their own.
+fn check_dimensions(width: u32, height: u32) -> Result<(), ProxyError> {
+  use crate::modules::proxy::dto::params::{MAX_IMAGE_ALLOC, MAX_SOURCE_DIMENSION};
+  if width > MAX_SOURCE_DIMENSION
+    || height > MAX_SOURCE_DIMENSION
+    || u64::from(width) * u64::from(height) * 4 > MAX_IMAGE_ALLOC
+  {
+    return Err(ProxyError::SourceTooLarge);
+  }
+  Ok(())
+}
+
+/// Width and height from the fixed-size header of a PSD file.
+fn psd_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+  let field = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+  Some((field(18)?, field(14)?))
+}
+
 fn decode_svg(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
   use resvg::tiny_skia::{Pixmap, Transform};
-  use resvg::usvg::{Options, Tree};
+  use resvg::usvg::{ImageHrefResolver, Options, Tree};
 
-  let opts = Options::default();
+  let opts = Options {
+    // An SVG may embed images as data URLs; references to files of this host stay unresolved.
+    image_href_resolver: ImageHrefResolver {
+      resolve_data: ImageHrefResolver::default_data_resolver(),
+      resolve_string: Box::new(|_, _| None),
+    },
+    ..Options::default()
+  };
   tracing::trace!("Parsing SVG data");
   let tree = Tree::from_data(bytes, &opts)
     .map_err(|e| ProxyError::InternalError(format!("svg parse: {e}")))?;
@@ -80,6 +105,9 @@ fn decode_svg(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
 
 fn decode_psd(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
   tracing::trace!("Decoding PSD data");
+  if let Some((width, height)) = psd_dimensions(bytes) {
+    check_dimensions(width, height)?;
+  }
   let doc =
     psd::Psd::from_bytes(bytes).map_err(|e| ProxyError::InternalError(format!("psd: {e}")))?;
   let rgba_bytes = doc.rgba();
@@ -105,6 +133,7 @@ fn decode_heic(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
   let handle = ctx
     .primary_image_handle()
     .map_err(|_| ProxyError::HeicDecodeError)?;
+  check_dimensions(handle.width(), handle.height())?;
   let lib = LibHeif::new();
   tracing::trace!("Decoding HEIC image to RGBA format");
   let image = lib
@@ -118,6 +147,7 @@ fn decode_heic(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
     .ok_or(ProxyError::HeicDecodeError)?;
   let width = image.width();
   let height = image.height();
+  check_dimensions(width, height)?;
   let stride = plane.stride;
   let row_bytes = (width * 4) as usize;
 
@@ -253,5 +283,42 @@ mod tests {
     let bytes = std::fs::read("tests/fixtures/minimal.pdf").unwrap();
     let img = dispatch("application/pdf", &bytes).unwrap();
     assert!(img.width() > 0 && img.height() > 0);
+  }
+
+  fn svg_with_image(href: &str) -> Vec<u8> {
+    format!(
+      r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image href="{href}" width="8" height="8"/></svg>"#
+    )
+    .into_bytes()
+  }
+
+  #[test]
+  fn security_svg_reads_no_local_files() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut png = Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0]))
+      .write_to(&mut png, image::ImageFormat::Png)
+      .unwrap();
+    let mut file = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+    std::io::Write::write_all(&mut file, png.get_ref()).unwrap();
+
+    let local = decode_svg(&svg_with_image(file.path().to_str().unwrap())).unwrap();
+    assert_eq!(local.to_rgba8().get_pixel(4, 4).0, [0, 0, 0, 0]);
+
+    let embedded = format!("data:image/png;base64,{}", STANDARD.encode(png.get_ref()));
+    let embedded = decode_svg(&svg_with_image(&embedded)).unwrap();
+    assert_eq!(embedded.to_rgba8().get_pixel(4, 4).0, [255, 0, 0, 255]);
+  }
+
+  #[test]
+  fn security_psd_dimension_limit() {
+    let mut header = b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x04".to_vec();
+    header.extend_from_slice(&30_000u32.to_be_bytes());
+    header.extend_from_slice(&30_000u32.to_be_bytes());
+    header.extend_from_slice(&[0, 8, 0, 3]);
+    assert!(matches!(
+      decode_psd(&header),
+      Err(ProxyError::SourceTooLarge)
+    ));
   }
 }

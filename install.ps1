@@ -21,7 +21,6 @@ $UrlBase = if ($Version -eq "latest") {
 } else {
   "https://github.com/$Repo/releases/download/$Version"
 }
-$Url = "$UrlBase/$Artifact"
 $Dest = Join-Path $InstallDir $BinName
 
 if (-not (Test-Path $InstallDir)) {
@@ -29,7 +28,32 @@ if (-not (Test-Path $InstallDir)) {
 }
 
 Write-Host "Downloading $Artifact..."
-Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing
+$Download = New-TemporaryFile
+$ChecksumsFile = New-TemporaryFile
+try {
+  Invoke-WebRequest -Uri "$UrlBase/$Artifact" -OutFile $Download -UseBasicParsing
+
+  # Releases up to v1.8.0 publish no checksums.
+  $HasChecksums = $true
+  try {
+    Invoke-WebRequest -Uri "$UrlBase/SHA256SUMS" -OutFile $ChecksumsFile -UseBasicParsing
+  } catch {
+    $HasChecksums = $false
+    Write-Warning "This release publishes no checksums, so the download is not verified"
+  }
+  if ($HasChecksums) {
+    $Expected = Get-Content $ChecksumsFile |
+      ForEach-Object { , ($_ -split '\s+') } |
+      Where-Object { $_[1] -eq $Artifact } |
+      ForEach-Object { $_[0] }
+    if (-not $Expected -or $Expected -ne (Get-FileHash $Download -Algorithm SHA256).Hash) {
+      throw "Checksum of $Artifact does not match"
+    }
+  }
+  Copy-Item $Download $Dest -Force
+} finally {
+  Remove-Item $Download, $ChecksumsFile -ErrorAction SilentlyContinue
+}
 
 # Add to PATH for current user if not already present
 $UserPath = [Environment]::GetEnvironmentVariable("PATH", "User")

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use semver::Version;
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 pub fn compare_versions(current: &str, latest: &str) -> std::cmp::Ordering {
@@ -38,6 +39,23 @@ pub fn download_url(tag: &str) -> String {
     tag,
     artifact_name()
   )
+}
+
+/// Name of the release file that lists the SHA-256 of every binary, in the format of `sha256sum`.
+const CHECKSUMS_FILE: &str = "SHA256SUMS";
+
+/// Checks `bytes` against the entry of `name` in `checksums`.
+pub fn verify_checksum(bytes: &[u8], checksums: &str, name: &str) -> Result<()> {
+  let expected = checksums
+    .lines()
+    .filter_map(|line| line.split_once(char::is_whitespace))
+    .find(|(_, file)| file.trim_start().trim_start_matches('*') == name)
+    .map(|(digest, _)| digest)
+    .ok_or_else(|| anyhow::anyhow!("{CHECKSUMS_FILE} has no entry for {name}"))?;
+  if !hex::encode(Sha256::digest(bytes)).eq_ignore_ascii_case(expected) {
+    anyhow::bail!("checksum of {name} does not match");
+  }
+  Ok(())
 }
 
 /// Re-execute the current process with elevated privileges.
@@ -179,6 +197,17 @@ pub async fn run_upgrade() -> Result<()> {
     .bytes()
     .await
     .map_err(|e| anyhow::anyhow!("Download failed: {e}"))?;
+  let checksums = client
+    .get(format!(
+      "https://github.com/ViGrise/previewproxy/releases/download/v{tag}/{CHECKSUMS_FILE}"
+    ))
+    .send()
+    .await
+    .and_then(reqwest::Response::error_for_status)
+    .map_err(|e| anyhow::anyhow!("Could not download {CHECKSUMS_FILE}: {e}"))?
+    .text()
+    .await?;
+  verify_checksum(&bytes, &checksums, artifact_name())?;
   tmp.write_all(&bytes)?;
   tmp.flush()?;
 
@@ -259,5 +288,13 @@ mod tests {
       "unexpected url: {url}"
     );
     assert!(url.contains("previewproxy-"), "unexpected url: {url}");
+  }
+
+  #[test]
+  fn test_verify_checksum() {
+    let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  app-linux\n";
+    assert!(verify_checksum(b"abc", sums, "app-linux").is_ok());
+    assert!(verify_checksum(b"abd", sums, "app-linux").is_err());
+    assert!(verify_checksum(b"abc", sums, "app").is_err());
   }
 }

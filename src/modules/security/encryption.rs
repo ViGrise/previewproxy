@@ -17,6 +17,8 @@ pub enum EncryptionError {
   InvalidUtf8,
   #[error("base64_decode_failed")]
   Base64,
+  #[error("not_authentic")]
+  NotAuthentic,
 }
 
 fn validate_key(key: &[u8]) -> Result<(), EncryptionError> {
@@ -26,10 +28,14 @@ fn validate_key(key: &[u8]) -> Result<(), EncryptionError> {
   }
 }
 
-fn derive_iv(key: &[u8], plaintext: &str) -> [u8; 16] {
+fn plaintext_mac(key: &[u8], plaintext: &str) -> Hmac<Sha256> {
   let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key size");
   mac.update(plaintext.as_bytes());
-  let result = mac.finalize().into_bytes();
+  mac
+}
+
+fn derive_iv(key: &[u8], plaintext: &str) -> [u8; 16] {
+  let result = plaintext_mac(key, plaintext).finalize().into_bytes();
   let mut iv = [0u8; 16];
   iv.copy_from_slice(&result[..16]);
   iv
@@ -87,6 +93,7 @@ pub fn encrypt(key: &[u8], plaintext: &str) -> Result<String, EncryptionError> {
   result
 }
 
+/// Decrypts a blob made by `encrypt`; a blob that `encrypt` did not make is an error.
 #[tracing::instrument(skip(key, blob), fields(key_len = key.len()))]
 pub fn decrypt(key: &[u8], blob: &str) -> Result<String, EncryptionError> {
   debug!("decrypt called");
@@ -106,14 +113,20 @@ pub fn decrypt(key: &[u8], blob: &str) -> Result<String, EncryptionError> {
     debug!(result = "err", error = %e, "decrypt failed");
     e
   })?;
-  let outcome = String::from_utf8(plaintext_bytes).map_err(|_| {
+  let plaintext = String::from_utf8(plaintext_bytes).map_err(|_| {
     debug!(result = "err", error = "invalid_utf8", "decrypt failed");
     EncryptionError::InvalidUtf8
-  });
-  if outcome.is_ok() {
-    debug!(result = "ok", "decrypt completed");
+  })?;
+  // The IV is a MAC of the plaintext, so a match proves the blob came from `encrypt` unchanged.
+  if plaintext_mac(key, &plaintext)
+    .verify_truncated_left(&iv)
+    .is_err()
+  {
+    debug!(result = "err", error = "not_authentic", "decrypt failed");
+    return Err(EncryptionError::NotAuthentic);
   }
-  outcome
+  debug!(result = "ok", "decrypt completed");
+  Ok(plaintext)
 }
 
 #[cfg(test)]
@@ -189,5 +202,18 @@ mod tests {
       err,
       EncryptionError::InvalidPadding | EncryptionError::InvalidUtf8
     ));
+  }
+
+  #[test]
+  fn test_changed_iv_is_rejected() {
+    let key = [7u8; 32];
+    let mut raw = URL_SAFE_NO_PAD
+      .decode(encrypt(&key, "https://example.com/a.png").unwrap())
+      .unwrap();
+    raw[0] ^= 1;
+    assert_eq!(
+      decrypt(&key, &URL_SAFE_NO_PAD.encode(raw)),
+      Err(EncryptionError::NotAuthentic)
+    );
   }
 }
