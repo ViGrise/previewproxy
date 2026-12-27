@@ -363,6 +363,10 @@ cargo fmt
 cargo clippy
 ```
 
+### Release builds
+
+Releases build binaries for Linux, macOS and Windows. To build them all from a pull request without a release, add the `release-build` label to it.
+
 ## Contributing
 
 Contributions are welcome. Please open an issue or pull request at [github.com/ViGrise/previewproxy](https://github.com/ViGrise/previewproxy).
