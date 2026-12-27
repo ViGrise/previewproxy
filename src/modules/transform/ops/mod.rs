@@ -2,6 +2,7 @@ pub mod alpha;
 pub mod best_format;
 pub mod blur;
 pub mod color;
+pub mod color_profile;
 pub mod decode;
 pub mod encode;
 pub mod gif_anim;

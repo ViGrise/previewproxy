@@ -1,3 +1,4 @@
+use super::color_profile::to_srgb;
 use crate::common::errors::ProxyError;
 use image::DynamicImage;
 use std::io::Cursor;
@@ -34,7 +35,9 @@ pub(super) fn decode_via_image_crate(bytes: &[u8]) -> Result<DynamicImage, Proxy
   decoder.set_limits(limits).map_err(failed)?;
   // The output carries no EXIF data, so the pixels take the orientation that EXIF asks for.
   let orientation = decoder.orientation().map_err(failed)?;
-  let mut img = DynamicImage::from_decoder(decoder).map_err(failed)?;
+  let icc_profile = decoder.icc_profile().map_err(failed)?;
+  let img = DynamicImage::from_decoder(decoder).map_err(failed)?;
+  let mut img = to_srgb(img, icc_profile.as_deref());
   img.apply_orientation(orientation);
   Ok(img)
 }
@@ -175,7 +178,8 @@ fn decode_heic(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
   );
   let rgba = image::RgbaImage::from_raw(width, height, out).ok_or(ProxyError::HeicDecodeError)?;
   tracing::trace!("Successfully decoded HEIC image to RGBA format");
-  Ok(DynamicImage::ImageRgba8(rgba))
+  let icc_profile = handle.color_profile_raw().map(|profile| profile.data);
+  Ok(to_srgb(rgba.into(), icc_profile.as_deref()))
 }
 
 fn decode_jxl(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
@@ -189,7 +193,9 @@ fn decode_jxl(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
   let (width, height) = decoder.dimensions();
   check_dimensions(width, height)?;
   decoder.set_limits(image_limits()).map_err(failed)?;
+  let icc_profile = decoder.icc_profile().map_err(failed)?;
   let img = DynamicImage::from_decoder(decoder).map_err(failed)?;
+  let img = to_srgb(img, icc_profile.as_deref());
   // The source may hold 16-bit or float samples, which some encoders do not take.
   Ok(DynamicImage::ImageRgba8(img.into_rgba8()))
 }
@@ -367,5 +373,24 @@ mod tests {
     assert_eq!(shown.dimensions(), (16, 32));
     assert!(shown.get_pixel(8, 4)[0] > 200, "red is at the top");
     assert!(shown.get_pixel(8, 28)[2] > 200, "blue is at the bottom");
+  }
+
+  #[test]
+  fn test_jpeg_with_a_wide_color_profile_becomes_srgb() {
+    use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
+    let photo = image::RgbImage::from_pixel(16, 16, image::Rgb([200, 100, 50]));
+    let mut bytes = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 100);
+    let profile = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    encoder.set_icc_profile(profile).unwrap();
+    encoder
+      .write_image(&photo, 16, 16, image::ExtendedColorType::Rgb8)
+      .unwrap();
+    let decoded = dispatch("image/jpeg", &bytes).unwrap().to_rgb8();
+    let [r, g, b] = decoded.get_pixel(8, 8).0;
+    assert!(
+      r.abs_diff(215) <= 3 && g.abs_diff(93) <= 3 && b.abs_diff(31) <= 3,
+      "{r} {g} {b}"
+    );
   }
 }
