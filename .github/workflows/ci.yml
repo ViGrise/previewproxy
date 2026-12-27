@@ -269,6 +269,10 @@ jobs:
           pattern: previewproxy-*
           merge-multiple: true
 
+      - name: List checksums
+        working-directory: artifacts
+        run: sha256sum previewproxy-* > SHA256SUMS
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

@@ -23,22 +23,49 @@ esac
 
 ARTIFACT="${BIN_NAME}-${OS}-${ARCH}"
 if [ "$VERSION" = "latest" ]; then
-  URL="https://github.com/${REPO}/releases/latest/download/${ARTIFACT}"
+  URL_BASE="https://github.com/${REPO}/releases/latest/download"
 else
-  URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARTIFACT}"
+  URL_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 DEST="${INSTALL_DIR}/${BIN_NAME}"
 
+download() {
+  if command -v curl &>/dev/null; then
+    curl -fL --progress-bar "$1" -o "$2"
+  elif command -v wget &>/dev/null; then
+    wget -qO "$2" --show-progress "$1"
+  else
+    echo "curl or wget is required" >&2
+    exit 1
+  fi
+}
+
+sha256() {
+  if command -v sha256sum &>/dev/null; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
 echo "Downloading ${ARTIFACT}..."
-if command -v curl &>/dev/null; then
-  curl -fL --progress-bar "$URL" -o "$DEST"
-elif command -v wget &>/dev/null; then
-  wget -qO "$DEST" --show-progress "$URL"
+download "${URL_BASE}/${ARTIFACT}" "${TMP_DIR}/${ARTIFACT}"
+
+# Releases up to v1.8.0 publish no checksums.
+if download "${URL_BASE}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS" 2>/dev/null; then
+  EXPECTED="$(awk -v name="$ARTIFACT" '$2 == name { print $1 }' "${TMP_DIR}/SHA256SUMS")"
+  if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$(sha256 "${TMP_DIR}/${ARTIFACT}")" ]; then
+    echo "Checksum of ${ARTIFACT} does not match" >&2
+    exit 1
+  fi
 else
-  echo "curl or wget is required" >&2
-  exit 1
+  echo "Warning: this release publishes no checksums, so the download is not verified" >&2
 fi
 
-chmod +x "$DEST"
+chmod 755 "${TMP_DIR}/${ARTIFACT}"
+mv "${TMP_DIR}/${ARTIFACT}" "$DEST"
 echo "Installed to $DEST"
 "$DEST" --version
