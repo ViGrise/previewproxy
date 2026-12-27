@@ -16,9 +16,9 @@ RUN apt-get update -y \
   && apt-get clean -y \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY . .
-RUN cargo build --release --bin previewproxy
+RUN cargo build --release --locked --bin previewproxy
 
 FROM debian:trixie-slim AS pdfium
 ARG PDFIUM_VERSION=8230
