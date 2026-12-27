@@ -20,6 +20,7 @@ pub struct Configuration {
   pub hmac_key: Option<String>,
   pub allowed_hosts: Vec<String>,
   pub source_url_encryption_key: Option<Vec<u8>>,
+  pub sealed_url_key: Option<Vec<u8>>,
   // Fetching
   pub fetch_timeout_secs: u64,
   pub fetch_retry_count: u32,
@@ -279,6 +280,8 @@ impl Configuration {
       hmac_key: env_var_opt("PP_HMAC_KEY"),
       source_url_encryption_key: env_var_opt("PP_SOURCE_URL_ENCRYPTION_KEY")
         .map(|s| parse_hex_key("PP_SOURCE_URL_ENCRYPTION_KEY", &s)),
+      sealed_url_key: env_var_opt("PP_SEALED_URL_KEY")
+        .map(|s| parse_hex_key("PP_SEALED_URL_KEY", &s)),
       allowed_hosts,
       fetch_timeout_secs: env_var_u64("PP_FETCH_TIMEOUT_SECS", 10),
       fetch_retry_count: env_var_u64("PP_FETCH_RETRY_COUNT", 3) as u32,
@@ -360,8 +363,16 @@ impl Configuration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0),
     });
-    if cfg.hmac_key.is_none() {
+    if cfg.hmac_key.is_none() && cfg.sealed_url_key.is_none() {
       tracing::warn!("HMAC_KEY is not set - all requests are unauthenticated");
+    }
+    if let Some(key) = &cfg.sealed_url_key
+      && !matches!(key.len(), 32 | 64)
+    {
+      panic!(
+        "SEALED_URL_KEY decoded to {} bytes - must be 32 or 64 (AES-128/256)",
+        key.len()
+      );
     }
     if let Some(key) = &cfg.source_url_encryption_key {
       if !matches!(key.len(), 16 | 24 | 32) {
@@ -401,8 +412,10 @@ impl Configuration {
       tracing::warn!("ALLOWED_HOSTS is not set - proxying requests to any host is allowed");
     }
     if cfg.env == Environment::Production {
-      if cfg.hmac_key.is_none() {
-        tracing::error!("Running in production without HMAC_KEY - this is a security risk");
+      if cfg.hmac_key.is_none() && cfg.sealed_url_key.is_none() {
+        tracing::error!(
+          "Running in production without HMAC_KEY or SEALED_URL_KEY - this is a security risk"
+        );
       }
       if cfg.allowed_hosts.is_empty() {
         tracing::error!("Running in production without ALLOWED_HOSTS - this is a security risk");
@@ -426,6 +439,10 @@ impl std::fmt::Debug for Configuration {
           .source_url_encryption_key
           .as_ref()
           .map(|k| format!("[redacted {} bytes]", k.len())),
+      )
+      .field(
+        "sealed_url_key",
+        &self.sealed_url_key.as_ref().map(|_| "[redacted]"),
       )
       .field("allowed_hosts", &self.allowed_hosts)
       .field("fetch_timeout_secs", &self.fetch_timeout_secs)

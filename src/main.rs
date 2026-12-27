@@ -45,6 +45,20 @@ fn main() {
         }
       }
     }
+    Some(Commands::SealUrl {
+      url,
+      transforms,
+      key,
+    }) => {
+      match previewproxy::modules::cli::subcommands::seal_url::run_seal_url(&url, &transforms, &key)
+      {
+        Ok(path) => println!("{path}"),
+        Err(e) => {
+          eprintln!("seal-url failed: {e}");
+          std::process::exit(1);
+        }
+      }
+    }
     None | Some(Commands::Serve) => {
       previewproxy::common::config::telemetry::setup_tracing();
       let cfg = previewproxy::common::config::Configuration::new();

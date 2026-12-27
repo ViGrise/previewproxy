@@ -6,7 +6,7 @@ use crate::modules::proxy::{
   dto::{ProcessResult, params::TransformParams},
   fetchable::Fetchable,
 };
-use crate::modules::security::{allowlist::Allowlist, hmac};
+use crate::modules::security::{allowlist::Allowlist, hmac, sealed_url};
 use crate::modules::transform::pipeline::{self, resolve_content_type};
 use bytes::Bytes;
 use std::sync::Arc;
@@ -14,6 +14,17 @@ use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tracing::Instrument;
 use url::Url;
+
+/// How a request names its source.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SourceForm {
+  /// The URL itself.
+  Plain,
+  /// A blob of `encryption::encrypt`.
+  Encrypted,
+  /// A token of `sealed_url::seal`, which also vouches for the transforms.
+  Sealed,
+}
 
 /// How long a client may take to accept the next part of a streamed source.
 const CLIENT_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -64,6 +75,7 @@ pub struct ProxyService {
   allowlist: Arc<Allowlist>,
   hmac_key: Option<String>,
   source_url_encryption_key: Option<Vec<u8>>,
+  sealed_url_key: Option<Vec<u8>>,
   default_source_url: Option<String>,
   ffmpeg_path: String,
   ffprobe_path: String,
@@ -85,6 +97,7 @@ impl ProxyService {
       allowlist,
       hmac_key: state.cfg.hmac_key.clone(),
       source_url_encryption_key: state.cfg.source_url_encryption_key.clone(),
+      sealed_url_key: state.cfg.sealed_url_key.clone(),
       default_source_url: state.cfg.default_source_url.clone(),
       ffmpeg_path: state.cfg.ffmpeg_path.clone(),
       ffprobe_path: state.cfg.ffprobe_path.clone(),
@@ -97,18 +110,32 @@ impl ProxyService {
     }
   }
 
-  fn resolve_url(&self, raw: &str, encrypted: bool) -> Result<String, ProxyError> {
+  fn resolve_url(
+    &self,
+    raw: &str,
+    form: SourceForm,
+    params: &TransformParams,
+  ) -> Result<String, ProxyError> {
     use crate::modules::security::encryption;
 
-    let url = if encrypted {
-      let key = self
-        .source_url_encryption_key
-        .as_ref()
-        .ok_or_else(|| ProxyError::InvalidParams("invalid encrypted url".into()))?;
-      encryption::decrypt(key, raw)
-        .map_err(|_| ProxyError::InvalidParams("invalid encrypted url".into()))?
-    } else {
-      raw.to_string()
+    let url = match form {
+      SourceForm::Plain => raw.to_string(),
+      SourceForm::Encrypted => {
+        let key = self
+          .source_url_encryption_key
+          .as_ref()
+          .ok_or_else(|| ProxyError::InvalidParams("invalid encrypted url".into()))?;
+        encryption::decrypt(key, raw)
+          .map_err(|_| ProxyError::InvalidParams("invalid encrypted url".into()))?
+      }
+      SourceForm::Sealed => {
+        let key = self
+          .sealed_url_key
+          .as_ref()
+          .ok_or_else(|| ProxyError::InvalidParams("sealed URLs are not enabled".into()))?;
+        sealed_url::open(key, &params.canonical_transforms(), raw)
+          .map_err(|_| ProxyError::InvalidSignature)?
+      }
     };
 
     let has_scheme = url.contains("://") || url.contains(":/");
@@ -134,18 +161,13 @@ impl ProxyService {
     &self,
     params: TransformParams,
     raw_url: String,
-    encrypted: bool,
+    form: SourceForm,
     permit: OwnedSemaphorePermit,
     queued_at: Instant,
   ) -> Result<ProcessResult, ProxyError> {
     let service = self.clone();
     tokio::spawn(
-      async move {
-        service
-          .run(params, raw_url, encrypted, permit, queued_at)
-          .await
-      }
-      .in_current_span(),
+      async move { service.run(params, raw_url, form, permit, queued_at).await }.in_current_span(),
     )
     .await
     .map_err(|e| ProxyError::InternalError(format!("request task: {e}")))?
@@ -153,7 +175,7 @@ impl ProxyService {
 
   /// Full request pipeline:
   ///
-  /// 1. HMAC signature verification (skipped when no key is configured)
+  /// 1. HMAC signature verification (skipped for sealed URLs and when no key is configured)
   /// 2. Allowlist check on image URL and watermark URL hosts
   /// 3. Cache lookup (L1 then L2); returns immediately on hit
   /// 4. In-flight deduplication: wait on existing request for the same key
@@ -169,7 +191,7 @@ impl ProxyService {
     &self,
     params: TransformParams,
     raw_url: String,
-    encrypted: bool,
+    form: SourceForm,
     permit: OwnedSemaphorePermit,
     queued_at: Instant,
   ) -> Result<ProcessResult, ProxyError> {
@@ -202,19 +224,25 @@ impl ProxyService {
       .with_label_values(&["queue"])
       .observe(queued_at.elapsed().as_secs_f64());
 
-    let image_url = self.resolve_url(&raw_url, encrypted)?;
-    // Encryption hides the origin from logs too, so they name an encrypted source by its blob.
-    let logged_url = if encrypted {
-      format!("enc/{raw_url}")
-    } else {
-      image_url.clone()
+    let image_url = self.resolve_url(&raw_url, form, &params)?;
+    // A hidden origin stays out of the logs, which name the source as the request does.
+    let logged_url = match form {
+      SourceForm::Plain => image_url.clone(),
+      SourceForm::Encrypted => format!("enc/{raw_url}"),
+      SourceForm::Sealed => format!("sealed/{raw_url}"),
     };
 
     // 1. Compute canonical once
     let canonical = params.canonical_string(&image_url);
 
-    // 2. HMAC check: if self.hmac_key is Some, verify params.sig against canonical_string
-    if let Some(key) = &self.hmac_key {
+    // 2. HMAC check: if self.hmac_key is Some, verify params.sig against canonical_string.
+    // A sealed URL is authentic by itself. With only a sealed URL key, nothing else is.
+    if form == SourceForm::Sealed {
+      tracing::info!(url = logged_url.as_str(), "sealed URL: valid");
+    } else if self.hmac_key.is_none() && self.sealed_url_key.is_some() {
+      tracing::info!("request is not sealed");
+      return Err(ProxyError::InvalidSignature);
+    } else if let Some(key) = &self.hmac_key {
       match &params.sig {
         None => {
           tracing::info!(url = logged_url.as_str(), "HMAC check: missing signature");
@@ -715,6 +743,7 @@ mod tests {
       app_port: 8080,
       hmac_key: None,
       source_url_encryption_key: None,
+      sealed_url_key: None,
       allowed_hosts: vec![],
       fetch_timeout_secs: 10,
       fetch_retry_count: 0,
@@ -790,6 +819,7 @@ mod tests {
       allowlist: Arc::new(Allowlist::new(allowed_hosts)),
       hmac_key: None,
       source_url_encryption_key: None,
+      sealed_url_key: None,
       default_source_url: None,
       ffmpeg_path: "ffmpeg".to_string(),
       ffprobe_path: "ffprobe".to_string(),
@@ -811,7 +841,7 @@ mod tests {
       .process(
         params,
         "s3:/some/key.jpg".to_string(),
-        false,
+        SourceForm::Plain,
         Arc::new(tokio::sync::Semaphore::new(1))
           .try_acquire_owned()
           .unwrap(),
@@ -840,7 +870,7 @@ mod tests {
       .process(
         params,
         "s3:/images/photo.jpg".to_string(),
-        false,
+        SourceForm::Plain,
         Arc::new(tokio::sync::Semaphore::new(1))
           .try_acquire_owned()
           .unwrap(),
@@ -885,6 +915,7 @@ mod tests {
       allowlist: Arc::new(Allowlist::new(vec![])),
       hmac_key: None,
       source_url_encryption_key: None,
+      sealed_url_key: None,
       default_source_url: None,
       ffmpeg_path: "ffmpeg".to_string(),
       ffprobe_path: "ffprobe".to_string(),
@@ -901,7 +932,7 @@ mod tests {
       .process(
         params,
         "s3:/v.mp4".to_string(),
-        false,
+        SourceForm::Plain,
         Arc::new(tokio::sync::Semaphore::new(1))
           .try_acquire_owned()
           .unwrap(),
@@ -949,6 +980,7 @@ mod tests {
       allowlist: Arc::new(Allowlist::new(vec![])),
       hmac_key: None,
       source_url_encryption_key: None,
+      sealed_url_key: None,
       default_source_url: None,
       ffmpeg_path: "ffmpeg".to_string(),
       ffprobe_path: "ffprobe".to_string(),
@@ -964,7 +996,7 @@ mod tests {
       .process(
         params,
         "s3:/v.mp4".to_string(),
-        false,
+        SourceForm::Plain,
         Arc::new(tokio::sync::Semaphore::new(1))
           .try_acquire_owned()
           .unwrap(),
@@ -1011,7 +1043,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         url.clone(),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1042,6 +1074,7 @@ mod streaming_tests {
       app_port: 8080,
       hmac_key: None,
       source_url_encryption_key: None,
+      sealed_url_key: None,
       allowed_hosts: vec![],
       fetch_timeout_secs: 10,
       fetch_retry_count: 0,
@@ -1093,6 +1126,7 @@ mod streaming_tests {
       allowlist: Arc::new(Allowlist::new(vec![])),
       hmac_key: None,
       source_url_encryption_key: None,
+      sealed_url_key: None,
       default_source_url: None,
       ffmpeg_path: "ffmpeg".to_string(),
       ffprobe_path: "ffprobe".to_string(),
@@ -1126,7 +1160,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         server.uri(),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1151,7 +1185,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         server.uri(),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1178,7 +1212,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         server.uri(),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1206,7 +1240,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         server.uri(),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1231,7 +1265,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         url.clone(),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1257,7 +1291,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         "s3:/some/key.jpg".to_string(),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1282,7 +1316,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         url.clone(),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1323,7 +1357,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         format!("{}/img.png", server.uri()),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1355,7 +1389,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         format!("{}/img.png", server.uri()),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1384,7 +1418,7 @@ mod streaming_tests {
         ..Default::default()
       },
       format!("{}/img.png", server.uri()),
-      false,
+      SourceForm::Plain,
       permits.clone().try_acquire_owned().unwrap(),
       std::time::Instant::now(),
     );
@@ -1414,7 +1448,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         format!("{}/img.png", server.uri()),
-        false,
+        SourceForm::Plain,
         permits.clone().try_acquire_owned().unwrap(),
         std::time::Instant::now(),
       )
@@ -1447,7 +1481,7 @@ mod streaming_tests {
       .process(
         TransformParams::default(),
         url.clone(),
-        false,
+        SourceForm::Plain,
         permit(),
         std::time::Instant::now(),
       )
@@ -1480,6 +1514,7 @@ mod url_resolution_tests {
       app_port: 8080,
       hmac_key: None,
       source_url_encryption_key: enc_key.clone(),
+      sealed_url_key: None,
       allowed_hosts: vec![],
       fetch_timeout_secs: 10,
       fetch_retry_count: 0,
@@ -1531,6 +1566,7 @@ mod url_resolution_tests {
       allowlist: Arc::new(Allowlist::new(vec![])),
       hmac_key: None,
       source_url_encryption_key: enc_key,
+      sealed_url_key: None,
       default_source_url,
       ffmpeg_path: "ffmpeg".to_string(),
       ffprobe_path: "ffprobe".to_string(),
@@ -1548,13 +1584,13 @@ mod url_resolution_tests {
     let svc = svc_with_defaults(Some("https://example.com/base".into()), Some(vec![0; 32]));
     for path in ["../secret", "%2e%2e/secret", "a\\secret"] {
       assert!(matches!(
-        svc.resolve_url(path, false),
+        svc.resolve_url(path, SourceForm::Plain, &TransformParams::default()),
         Err(ProxyError::InvalidParams(_))
       ));
     }
     for blob in ["!", "AAAA", ""] {
       assert!(
-        matches!(svc.resolve_url(blob, true), Err(ProxyError::InvalidParams(m)) if m == "invalid encrypted url")
+        matches!(svc.resolve_url(blob, SourceForm::Encrypted, &TransformParams::default()), Err(ProxyError::InvalidParams(m)) if m == "invalid encrypted url")
       );
     }
   }
@@ -1563,7 +1599,11 @@ mod url_resolution_tests {
   fn test_resolve_url_absolute_http_unchanged() {
     let svc = svc_with_defaults(None, None);
     let result = svc
-      .resolve_url("https://cdn.example.com/img.jpg", false)
+      .resolve_url(
+        "https://cdn.example.com/img.jpg",
+        SourceForm::Plain,
+        &TransformParams::default(),
+      )
       .unwrap();
     assert_eq!(result, "https://cdn.example.com/img.jpg");
   }
@@ -1571,49 +1611,73 @@ mod url_resolution_tests {
   #[test]
   fn test_resolve_url_s3_unchanged() {
     let svc = svc_with_defaults(None, None);
-    let result = svc.resolve_url("s3:/bucket/key.jpg", false).unwrap();
+    let result = svc
+      .resolve_url(
+        "s3:/bucket/key.jpg",
+        SourceForm::Plain,
+        &TransformParams::default(),
+      )
+      .unwrap();
     assert_eq!(result, "s3:/bucket/key.jpg");
   }
 
   #[test]
   fn test_resolve_url_local_unchanged() {
     let svc = svc_with_defaults(None, None);
-    let result = svc.resolve_url("local:/images/img.jpg", false).unwrap();
+    let result = svc
+      .resolve_url(
+        "local:/images/img.jpg",
+        SourceForm::Plain,
+        &TransformParams::default(),
+      )
+      .unwrap();
     assert_eq!(result, "local:/images/img.jpg");
   }
 
   #[test]
   fn test_resolve_url_alias_unchanged() {
     let svc = svc_with_defaults(None, None);
-    let result = svc.resolve_url("mycdn:/img.jpg", false).unwrap();
+    let result = svc
+      .resolve_url(
+        "mycdn:/img.jpg",
+        SourceForm::Plain,
+        &TransformParams::default(),
+      )
+      .unwrap();
     assert_eq!(result, "mycdn:/img.jpg");
   }
 
   #[test]
   fn test_resolve_url_relative_prepends_base() {
     let svc = svc_with_defaults(Some("https://cdn.example.com".to_string()), None);
-    let result = svc.resolve_url("/photo.jpg", false).unwrap();
+    let result = svc
+      .resolve_url("/photo.jpg", SourceForm::Plain, &TransformParams::default())
+      .unwrap();
     assert_eq!(result, "https://cdn.example.com/photo.jpg");
   }
 
   #[test]
   fn test_resolve_url_relative_base_trailing_slash() {
     let svc = svc_with_defaults(Some("https://cdn.example.com/".to_string()), None);
-    let result = svc.resolve_url("/photo.jpg", false).unwrap();
+    let result = svc
+      .resolve_url("/photo.jpg", SourceForm::Plain, &TransformParams::default())
+      .unwrap();
     assert_eq!(result, "https://cdn.example.com/photo.jpg");
   }
 
   #[test]
   fn test_resolve_url_relative_no_leading_slash() {
     let svc = svc_with_defaults(Some("https://cdn.example.com".to_string()), None);
-    let result = svc.resolve_url("photo.jpg", false).unwrap();
+    let result = svc
+      .resolve_url("photo.jpg", SourceForm::Plain, &TransformParams::default())
+      .unwrap();
     assert_eq!(result, "https://cdn.example.com/photo.jpg");
   }
 
   #[test]
   fn test_resolve_url_relative_no_default_errors() {
     let svc = svc_with_defaults(None, None);
-    let result = svc.resolve_url("/photo.jpg", false);
+    let result = svc.resolve_url("/photo.jpg", SourceForm::Plain, &TransformParams::default());
     assert!(
       matches!(result, Err(ProxyError::InvalidParams(ref m)) if m.contains("Invalid source URL")),
       "got: {:?}",
@@ -1627,14 +1691,20 @@ mod url_resolution_tests {
     let plaintext = "https://cdn.example.com/img.jpg";
     let blob = crate::modules::security::encryption::encrypt(&key, plaintext).unwrap();
     let svc = svc_with_defaults(None, Some(key));
-    let result = svc.resolve_url(&blob, true).unwrap();
+    let result = svc
+      .resolve_url(&blob, SourceForm::Encrypted, &TransformParams::default())
+      .unwrap();
     assert_eq!(result, plaintext);
   }
 
   #[test]
   fn test_resolve_url_encrypted_no_key_errors() {
     let svc = svc_with_defaults(None, None);
-    let result = svc.resolve_url("someblob", true);
+    let result = svc.resolve_url(
+      "someblob",
+      SourceForm::Encrypted,
+      &TransformParams::default(),
+    );
     assert!(
       matches!(result, Err(ProxyError::InvalidParams(ref m)) if m == "invalid encrypted url"),
       "got: {:?}",
@@ -1647,7 +1717,9 @@ mod url_resolution_tests {
     let key = b"01234567890123456789012345678901".to_vec();
     let blob = crate::modules::security::encryption::encrypt(&key, "/photo.jpg").unwrap();
     let svc = svc_with_defaults(Some("https://cdn.example.com".to_string()), Some(key));
-    let result = svc.resolve_url(&blob, true).unwrap();
+    let result = svc
+      .resolve_url(&blob, SourceForm::Encrypted, &TransformParams::default())
+      .unwrap();
     assert_eq!(result, "https://cdn.example.com/photo.jpg");
   }
 }

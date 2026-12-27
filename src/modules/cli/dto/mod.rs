@@ -14,4 +14,15 @@ pub enum Commands {
     #[arg(long, env = "SOURCE_URL_ENCRYPTION_KEY")]
     key: String,
   },
+  /// Seal a source URL and its transforms into a request path
+  SealUrl {
+    /// The source URL to seal
+    url: String,
+    /// Transforms of the request in path style, for example `480x480,webp`
+    #[arg(short, long, default_value = "")]
+    transforms: String,
+    /// Hex-encoded AES-SIV key (32 or 64 bytes)
+    #[arg(long, env = "PP_SEALED_URL_KEY")]
+    key: String,
+  },
 }

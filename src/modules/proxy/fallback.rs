@@ -91,6 +91,7 @@ mod tests {
       hmac_key: None,
       ttl: 86400,
       source_url_encryption_key: None,
+      sealed_url_key: None,
       allowed_hosts: vec![],
       fetch_timeout_secs: 10,
       fetch_retry_count: 0,

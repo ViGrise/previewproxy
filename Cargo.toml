@@ -83,6 +83,7 @@ url = "2"
 httpdate = "1"
 semver = "1"
 prometheus = { version = "0.14", features = ["process"] }
+aes-siv = { version = "0.8", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
