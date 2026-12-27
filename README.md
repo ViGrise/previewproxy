@@ -18,6 +18,7 @@ A fast, self-hosted image proxy written in Rust. Fetch images from HTTP URLs, S3
 ## Features
 
 - **On-the-fly transforms** - resize, crop, rotate, flip, grayscale, brightness/contrast, blur, watermark, format conversion (JPEG, PNG, WebP, AVIF, JXL)
+- **Correct orientation** - transformed photos are turned as their EXIF data asks
 - **Multiple sources** - remote HTTP URLs, S3-compatible buckets, and local filesystem
 - **Two request styles** - path-style (`/300x200,webp/https://example.com/img.jpg`) and query-style (`/proxy?url=...&w=300&h=200`)
 - **Animated GIF pipeline** - output all frames of an animated GIF, optionally applying transforms to a selected frame range
