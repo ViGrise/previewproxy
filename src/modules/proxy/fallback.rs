@@ -116,6 +116,7 @@ mod tests {
       cors_allow_origin: vec!["*".to_string()],
       cors_max_age_secs: 600,
       max_concurrent_requests: 256,
+      max_concurrent_transforms: 4,
       input_disallow: HashSet::new(),
       output_disallow: HashSet::new(),
       transform_disallow: HashSet::new(),

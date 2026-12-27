@@ -63,7 +63,7 @@ pub struct Cli {
   #[arg(long, env = "PP_CACHE_DISK_TTL_SECS", default_value = "86400")]
   pub cache_disk_ttl_secs: u64,
 
-  /// L2 disk cache max size in MB (empty = unlimited)
+  /// L2 disk cache max size in MB (empty = 10240, 0 = unlimited)
   #[arg(long, env = "PP_CACHE_DISK_MAX_MB", default_value = "")]
   pub cache_disk_max_mb: String,
 
@@ -110,6 +110,10 @@ pub struct Cli {
   /// Max in-flight requests before returning 503
   #[arg(long, env = "PP_MAX_CONCURRENT_REQUESTS", default_value_t = 256)]
   pub max_concurrent_requests: u32,
+
+  /// Max images processed at the same time; further ones wait (default: the CPU cores)
+  #[arg(long, env = "PP_MAX_CONCURRENT_TRANSFORMS", default_value = "")]
+  pub max_concurrent_transforms: String,
 
   /// Log level filter (e.g. previewproxy=info,tower_http=info)
   #[arg(
@@ -257,6 +261,10 @@ impl Cli {
       std::env::set_var(
         "PP_MAX_CONCURRENT_REQUESTS",
         self.max_concurrent_requests.to_string(),
+      );
+      std::env::set_var(
+        "PP_MAX_CONCURRENT_TRANSFORMS",
+        &self.max_concurrent_transforms,
       );
       std::env::set_var("RUST_LOG", &self.rust_log);
       std::env::set_var(

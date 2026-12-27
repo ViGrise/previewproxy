@@ -11,7 +11,7 @@ use crate::modules::transform::pipeline::{self, resolve_content_type};
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::Instrument;
 use url::Url;
 
@@ -85,6 +85,7 @@ pub struct ProxyService {
   transform_disallow: std::collections::HashSet<crate::common::config::DisallowedTransform>,
   best_format: crate::common::config::BestFormatConfig,
   metrics: Arc<crate::modules::metrics::Metrics>,
+  transforms: Arc<Semaphore>,
 }
 
 impl ProxyService {
@@ -107,6 +108,7 @@ impl ProxyService {
       transform_disallow: state.cfg.transform_disallow.clone(),
       best_format: state.cfg.best_format.clone(),
       metrics: state.metrics.clone(),
+      transforms: state.transforms.clone(),
     }
   }
 
@@ -518,6 +520,13 @@ impl ProxyService {
       return Err(e);
     }
 
+    // Decoded images take far more memory than their files, so only a few exist at a time.
+    let _transform_slot = self
+      .transforms
+      .acquire()
+      .await
+      .map_err(|e| ProxyError::InternalError(e.to_string()))?;
+
     // 8. Video interception (extract first/seeked frame and continue as PNG)
     let is_video = src_ct
       .as_deref()
@@ -768,6 +777,7 @@ mod tests {
       cors_allow_origin: vec!["*".to_string()],
       cors_max_age_secs: 600,
       max_concurrent_requests: 256,
+      max_concurrent_transforms: 4,
       input_disallow: std::collections::HashSet::new(),
       output_disallow: std::collections::HashSet::new(),
       transform_disallow: std::collections::HashSet::new(),
@@ -829,6 +839,7 @@ mod tests {
       transform_disallow: std::collections::HashSet::new(),
       best_format: crate::common::config::BestFormatConfig::default(),
       metrics: crate::modules::metrics::Metrics::new(""),
+      transforms: Arc::new(tokio::sync::Semaphore::new(4)),
     }
   }
 
@@ -925,6 +936,7 @@ mod tests {
       transform_disallow: std::collections::HashSet::new(),
       best_format: crate::common::config::BestFormatConfig::default(),
       metrics: crate::modules::metrics::Metrics::new(""),
+      transforms: Arc::new(tokio::sync::Semaphore::new(4)),
     };
 
     let params = TransformParams::default();
@@ -990,6 +1002,7 @@ mod tests {
       transform_disallow: std::collections::HashSet::new(),
       best_format: crate::common::config::BestFormatConfig::default(),
       metrics: crate::modules::metrics::Metrics::new(""),
+      transforms: Arc::new(tokio::sync::Semaphore::new(4)),
     };
     let params = TransformParams::default();
     let result = svc
@@ -1099,6 +1112,7 @@ mod streaming_tests {
       cors_allow_origin: vec!["*".to_string()],
       cors_max_age_secs: 600,
       max_concurrent_requests: 256,
+      max_concurrent_transforms: 4,
       input_disallow: std::collections::HashSet::new(),
       output_disallow: std::collections::HashSet::new(),
       transform_disallow: std::collections::HashSet::new(),
@@ -1136,6 +1150,7 @@ mod streaming_tests {
       transform_disallow: std::collections::HashSet::new(),
       best_format: crate::common::config::BestFormatConfig::default(),
       metrics: crate::modules::metrics::Metrics::new(""),
+      transforms: Arc::new(tokio::sync::Semaphore::new(4)),
     };
     (svc, cache)
   }
@@ -1539,6 +1554,7 @@ mod url_resolution_tests {
       cors_allow_origin: vec!["*".to_string()],
       cors_max_age_secs: 600,
       max_concurrent_requests: 256,
+      max_concurrent_transforms: 4,
       input_disallow: std::collections::HashSet::new(),
       output_disallow: std::collections::HashSet::new(),
       transform_disallow: std::collections::HashSet::new(),
@@ -1576,6 +1592,7 @@ mod url_resolution_tests {
       transform_disallow: std::collections::HashSet::new(),
       best_format: crate::common::config::BestFormatConfig::default(),
       metrics: crate::modules::metrics::Metrics::new(""),
+      transforms: Arc::new(tokio::sync::Semaphore::new(4)),
     }
   }
 
