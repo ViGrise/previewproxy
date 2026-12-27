@@ -14,6 +14,7 @@ pub fn dispatch(mime: &str, bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
     "image/vnd.adobe.photoshop" | "image/x-photoshop" => decode_psd(bytes),
     "image/heic" | "image/heif" => decode_heic(bytes),
     "application/pdf" => decode_pdf(bytes),
+    "image/jxl" => decode_jxl(bytes),
     _ => decode_via_image_crate(bytes),
   }
 }
@@ -166,6 +167,22 @@ fn decode_heic(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
   let rgba = image::RgbaImage::from_raw(width, height, out).ok_or(ProxyError::HeicDecodeError)?;
   tracing::trace!("Successfully decoded HEIC image to RGBA format");
   Ok(DynamicImage::ImageRgba8(rgba))
+}
+
+fn decode_jxl(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
+  use image::ImageDecoder;
+  use jxl_oxide::{JxlThreadPool, integration::JxlDecoder};
+
+  tracing::trace!("Decoding JPEG XL data");
+  let failed = |e: image::ImageError| ProxyError::InternalError(format!("jxl: {e}"));
+  let mut decoder =
+    JxlDecoder::with_thread_pool(Cursor::new(bytes), JxlThreadPool::none()).map_err(failed)?;
+  let (width, height) = decoder.dimensions();
+  check_dimensions(width, height)?;
+  decoder.set_limits(image_limits()).map_err(failed)?;
+  let img = DynamicImage::from_decoder(decoder).map_err(failed)?;
+  // The source may hold 16-bit or float samples, which some encoders do not take.
+  Ok(DynamicImage::ImageRgba8(img.into_rgba8()))
 }
 
 fn decode_pdf(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
