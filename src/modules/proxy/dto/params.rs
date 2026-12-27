@@ -96,7 +96,10 @@ impl TransformParams {
     let local_pct_pos = path
       .rfind("/local:%2F")
       .or_else(|| path.rfind("/local:%2f"));
-    let enc_pos = path.rfind("/enc/");
+    // The part before `/enc/` must be transforms, so a source URL may contain that segment.
+    let enc_pos = path
+      .rfind("/enc/")
+      .filter(|pos| parse_options(path[..*pos].trim_matches('/')).is_ok());
 
     // Find last alias-style delimiter: /WORD:/ where WORD doesn't produce ://
     // Scan for ":/" occurrences and find the preceding "/" to get the split pos
@@ -1031,6 +1034,18 @@ mod tests {
       TransformParams::from_path("300x200/https://example.com/sealed/photo").unwrap();
     assert_eq!(params.w, Some(300));
     assert_eq!(url, "https://example.com/sealed/photo");
+  }
+
+  #[test]
+  fn test_enc_segment_inside_a_source_url_is_part_of_the_url() {
+    for (path, width) in [
+      ("300x200/https://example.com/enc/photo.jpg", Some(300)),
+      ("https://example.com/enc/photo.jpg", None),
+    ] {
+      let (params, url) = TransformParams::from_path(path).unwrap();
+      assert_eq!(params.w, width);
+      assert_eq!(url, "https://example.com/enc/photo.jpg");
+    }
   }
 
   #[test]
