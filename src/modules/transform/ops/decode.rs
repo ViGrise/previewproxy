@@ -71,18 +71,18 @@ fn psd_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 fn decode_svg(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
   use resvg::tiny_skia::{Pixmap, Transform};
-  use resvg::usvg::{ImageHrefResolver, Options, Tree};
+  use resvg::usvg::{ImageHrefResolver, Options, Resolvers, Tree};
 
-  let opts = Options {
+  let resolvers = Resolvers {
     // An SVG may embed images as data URLs; references to files of this host stay unresolved.
-    image_href_resolver: ImageHrefResolver {
+    image_href: ImageHrefResolver {
       resolve_data: ImageHrefResolver::default_data_resolver(),
-      resolve_string: Box::new(|_, _| None),
+      resolve_string: Box::new(|_, _, _| None),
     },
-    ..Options::default()
+    ..Resolvers::default()
   };
   tracing::trace!("Parsing SVG data");
-  let tree = Tree::from_data(bytes, &opts)
+  let tree = Tree::from_data(bytes, &Options::default(), &resolvers)
     .map_err(|e| ProxyError::InternalError(format!("svg parse: {e}")))?;
 
   let size = tree.size();

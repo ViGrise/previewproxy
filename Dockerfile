@@ -21,7 +21,7 @@ COPY . .
 RUN cargo build --release --bin previewproxy
 
 FROM debian:trixie-slim AS pdfium
-ARG PDFIUM_VERSION=7749
+ARG PDFIUM_VERSION=8230
 ARG TARGETARCH
 RUN apt-get update -y \
   && apt-get install -y --no-install-recommends ca-certificates curl \

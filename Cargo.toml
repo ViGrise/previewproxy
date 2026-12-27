@@ -54,7 +54,7 @@ ab_glyph = "0.2"
 moxcms = "0.8"
 ravif = "0.13"
 bytemuck = { version = "1", features = ["derive"] }
-resvg = "0.48"
+resvg = "0.51"
 psd = "0.3"
 jixel = "0.6"
 jxl-oxide = { version = "0.12", default-features = false, features = ["image"] }
