@@ -34,7 +34,7 @@ fn resize_to_cover(img: &DynamicImage, w: u32, h: u32) -> Result<DynamicImage, P
   )
 }
 
-/// Resizes to `w` x `h`; a missing or zero side follows from the aspect ratio. No side of the result
+/// Resizes to `w` x `h`, which `scale-down` does only for a larger image; a missing or zero side follows from the aspect ratio. No side of the result
 /// passes `MAX_DIMENSION`: an image whose derived side would is scaled to fit inside it.
 #[tracing::instrument(skip(img), fields(orig_w = img.width(), orig_h = img.height()))]
 pub fn resize(
@@ -58,6 +58,7 @@ pub fn resize(
   let clamped = (target_w, target_h) != (derived_w, derived_h);
 
   let result = match fit {
+    "scale-down" if scale_to(&img, target_w, target_h, f64::min) >= 1.0 => return Ok(img),
     "cover" | "crop" if !clamped => resize_to_cover(&img, target_w, target_h)?,
     _ => {
       let scale = scale_to(&img, target_w, target_h, f64::min);
@@ -125,5 +126,17 @@ mod tests {
   fn test_oversized_working_buffer_is_rejected() {
     assert!(check_working_size(16384, 4096).is_ok());
     assert!(check_working_size(16384, 4097).is_err());
+  }
+
+  #[test]
+  fn test_scale_down_never_enlarges() {
+    let size = |w, h| {
+      let img = DynamicImage::new_rgb8(40, 20);
+      let resized = resize(img, w, h, "scale-down").unwrap();
+      (resized.width(), resized.height())
+    };
+    assert_eq!(size(Some(400), None), (40, 20));
+    assert_eq!(size(Some(400), Some(10)), (20, 10));
+    assert_eq!(size(Some(20), None), (20, 10));
   }
 }
