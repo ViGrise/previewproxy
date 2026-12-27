@@ -79,6 +79,14 @@ impl TransformParams {
   /// Parse from path wildcard string (everything after the leading slash in /*path).
   /// Splits at the last /https:// or /http:// to find image URL.
   pub fn from_path(path: &str) -> Result<(Self, String), ProxyError> {
+    // The part before `/sealed/` must be transforms, so a source URL may contain that segment.
+    if let Some((prefix, token)) = path.rsplit_once("/sealed/")
+      && !token.contains('/')
+      && let Ok(params) = parse_options(prefix.trim_matches('/'))
+    {
+      return Ok((params, format!("sealed/{token}")));
+    }
+
     // Find last occurrence of each delimiter, in priority order
     let https_pos = path.rfind("/https://");
     let http_pos = path.rfind("/http://");
@@ -235,10 +243,20 @@ impl TransformParams {
     }
   }
 
-  /// Canonical string for HMAC and cache key (excludes sig).
+  /// Canonical string for HMAC and cache key (excludes sig): the transforms, then the source URL.
+  pub fn canonical_string(&self, url: &str) -> String {
+    format!("{}:{url}", self.canonical_transforms())
+  }
+
+  /// Parses transforms written as in path-style requests, such as `480x480,webp`.
+  pub fn from_options(options: &str) -> Result<Self, ProxyError> {
+    parse_options(options)
+  }
+
+  /// The transforms in canonical form (excludes sig).
   /// Alphabetically sorted by query-style key name.
   /// Free text is escaped, so one string describes exactly one request.
-  pub fn canonical_string(&self, url: &str) -> String {
+  pub fn canonical_transforms(&self) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(v) = &self.blur {
       parts.push(format!("blur={v}"));
@@ -324,7 +342,7 @@ impl TransformParams {
     if let Some(v) = &self.wmt_font {
       parts.push(format!("wmt_font={}", escape_free_text(v)));
     }
-    format!("{}:{}", parts.join("&"), url)
+    parts.join("&")
   }
 
   /// Returns true if any transform option is set.
@@ -1005,6 +1023,14 @@ mod tests {
       params.canonical_string("https://example.com/a.jpg"),
       "wm=https://example.com/logo.png:https://example.com/a.jpg"
     );
+  }
+
+  #[test]
+  fn test_sealed_segment_inside_a_source_url_is_part_of_the_url() {
+    let (params, url) =
+      TransformParams::from_path("300x200/https://example.com/sealed/photo").unwrap();
+    assert_eq!(params.w, Some(300));
+    assert_eq!(url, "https://example.com/sealed/photo");
   }
 
   #[test]

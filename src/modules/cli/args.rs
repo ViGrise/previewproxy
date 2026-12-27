@@ -123,6 +123,10 @@ pub struct Cli {
   #[arg(long, env = "PP_SOURCE_URL_ENCRYPTION_KEY")]
   pub source_url_encryption_key: Option<String>,
 
+  /// Hex-encoded AES-SIV key for sealed URLs (leave empty to disable)
+  #[arg(long, env = "PP_SEALED_URL_KEY")]
+  pub sealed_url_key: Option<String>,
+
   /// Enable S3 as an image source
   #[arg(long, env = "PP_S3_ENABLED", default_value_t = false)]
   pub s3_enabled: bool,
@@ -258,6 +262,10 @@ impl Cli {
       std::env::set_var(
         "PP_SOURCE_URL_ENCRYPTION_KEY",
         self.source_url_encryption_key.as_deref().unwrap_or(""),
+      );
+      std::env::set_var(
+        "PP_SEALED_URL_KEY",
+        self.sealed_url_key.as_deref().unwrap_or(""),
       );
       std::env::set_var(
         "PP_DEFAULT_SOURCE_URL",

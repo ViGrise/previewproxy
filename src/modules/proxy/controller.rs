@@ -9,7 +9,7 @@ use crate::modules::proxy::{
     ProcessResult,
     params::{TransformParams, from_query},
   },
-  service::ProxyService,
+  service::{ProxyService, SourceForm},
 };
 use axum::{
   Router,
@@ -94,15 +94,20 @@ async fn handle_query_inner(
   permit: OwnedSemaphorePermit,
   queued_at: Instant,
 ) -> Result<Response, ProxyError> {
-  let raw_url = query
-    .get("url")
-    .cloned()
-    .ok_or_else(|| ProxyError::InvalidParams("missing `url` query param".to_string()))?;
-  let encrypted = query.contains_key("enc");
+  let (raw_url, form) = match (query.get("sealed"), query.get("url")) {
+    (Some(token), _) => (token.clone(), SourceForm::Sealed),
+    (None, Some(url)) if query.contains_key("enc") => (url.clone(), SourceForm::Encrypted),
+    (None, Some(url)) => (url.clone(), SourceForm::Plain),
+    (None, None) => {
+      return Err(ProxyError::InvalidParams(
+        "missing `url` query param".to_string(),
+      ));
+    }
+  };
   let params = from_query(&query)?;
   let service = ProxyService::new(&state);
   let result = service
-    .process(params, raw_url, encrypted, permit, queued_at)
+    .process(params, raw_url, form, permit, queued_at)
     .await;
   match result {
     Ok(r) => Ok(build_response(r, &state.cfg)),
@@ -125,20 +130,19 @@ async fn handle_path_inner(
   queued_at: Instant,
 ) -> Result<Response, ProxyError> {
   let (mut params, raw_url) = TransformParams::from_path(&path)?;
-  let encrypted = raw_url.starts_with("enc/");
-  let raw_url = if encrypted {
-    raw_url["enc/".len()..].to_string()
+  let (raw_url, form) = if let Some(blob) = raw_url.strip_prefix("enc/") {
+    (blob.to_string(), SourceForm::Encrypted)
+  } else if let Some(token) = raw_url.strip_prefix("sealed/") {
+    (token.to_string(), SourceForm::Sealed)
   } else {
-    raw_url
+    (raw_url, SourceForm::Plain)
   };
   if !query.is_empty() {
     let query_params = from_query(&query)?;
     params.merge_from(query_params);
   }
   let svc = ProxyService::new(&state);
-  let result = svc
-    .process(params, raw_url, encrypted, permit, queued_at)
-    .await;
+  let result = svc.process(params, raw_url, form, permit, queued_at).await;
   match result {
     Ok(r) => Ok(build_response(r, &state.cfg)),
     Err(ref e) if is_upstream_error(e) => {
@@ -306,6 +310,7 @@ mod concurrency_tests {
       app_port: 8080,
       hmac_key: None,
       source_url_encryption_key: None,
+      sealed_url_key: None,
       allowed_hosts: vec![],
       fetch_timeout_secs: 10,
       fetch_retry_count: 0,
@@ -494,6 +499,64 @@ mod concurrency_tests {
       }
     }
     assert_eq!(answers.len(), 1, "{answers:?}");
+  }
+
+  #[tokio::test]
+  async fn test_sealed_url_is_bound_to_its_transforms() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+      .write_to(&mut png, image::ImageFormat::Png)
+      .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+      .respond_with(
+        ResponseTemplate::new(200)
+          .set_body_bytes(png.into_inner())
+          .insert_header("content-type", "image/png"),
+      )
+      .mount(&server)
+      .await;
+
+    let key = vec![7u8; 64];
+    let token =
+      crate::modules::security::sealed_url::seal(&key, "format=webp&w=2", &server.uri()).unwrap();
+    let plain = urlencoding::encode(&server.uri()).to_string();
+
+    for hmac_key in [None, Some("secret".to_string())] {
+      let base = make_state(256);
+      let mut cfg = (*base.cfg).clone();
+      cfg.sealed_url_key = Some(key.clone());
+      cfg.hmac_key = hmac_key;
+      let app = crate::modules::router(AppState {
+        cfg: Arc::new(cfg),
+        ..base
+      });
+      for (uri, expected) in [
+        (format!("/w=2,webp/sealed/{token}"), StatusCode::OK),
+        (
+          format!("/proxy?sealed={token}&w=2&format=webp"),
+          StatusCode::OK,
+        ),
+        (format!("/w=3,webp/sealed/{token}"), StatusCode::FORBIDDEN),
+        (
+          format!("/w=2,webp/sealed/{token}?q=50"),
+          StatusCode::FORBIDDEN,
+        ),
+        (
+          format!("/proxy?url={plain}&w=2&format=webp"),
+          StatusCode::FORBIDDEN,
+        ),
+      ] {
+        let req = axum::http::Request::builder()
+          .uri(&uri)
+          .body(axum::body::Body::empty())
+          .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected, "{uri}");
+      }
+    }
   }
 
   #[tokio::test]

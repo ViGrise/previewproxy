@@ -23,7 +23,7 @@ A fast, self-hosted image proxy written in Rust. Fetch images from HTTP URLs, S3
 - **Animated GIF pipeline** - output all frames of an animated GIF, optionally applying transforms to a selected frame range
 - **Video thumbnail extraction** - extract a frame from MP4, MKV, AVI and pass it through the normal transform pipeline
 - **Multi-tier cache** - L1 in-memory (moka) + L2 disk with singleflight dedup
-- **Security** - domain allowlist, optional HMAC request signing, source URL encryption (AES-CBC), configurable CORS origins, SSRF protection (private IP blocking, per-hop allowlist re-validation on redirects), input/output/transform disallow lists.
+- **Security** - domain allowlist, optional HMAC request signing, sealed URLs (AES-SIV), source URL encryption (AES-CBC), configurable CORS origins, SSRF protection (private IP blocking, per-hop allowlist re-validation on redirects), input/output/transform disallow lists.
 
 ## Request Styles
 
@@ -172,7 +172,7 @@ Set `PP_HMAC_KEY` to require signed requests. The signature is computed as:
 HMAC-SHA256(key, canonical_string)
 ```
 
-where `canonical_string` is alphabetically sorted `key=value` pairs (excluding `sig`) joined by `&`, followed by `:` and the decoded image URL. Encode the result as URL-safe base64 (no padding) and pass it as the `sig` parameter.
+where `canonical_string` is alphabetically sorted `key=value` pairs (excluding `sig`) joined by `&`, followed by `:` and the decoded image URL. Encode the result as URL-safe base64 (no padding) and pass it as the `sig` parameter. The `bg` parameter is an exception to the order: it comes directly after `wmt`.
 
 In the values of `wm`, `wm_pos`, `wmt`, `wmt_color`, `wmt_font` and `bg`, percent-encode `%`, `&` and `:` (`%25`, `%26`, `%3A`) in the canonical string. Keep the `:` after the scheme of a `wm` URL. An encrypted source URL is signed in its decrypted form.
 
@@ -220,6 +220,46 @@ Tokens: `resize`, `rotate`, `flip`, `grayscale`, `brightness`, `contrast`, `blur
 ### SSRF Protection
 
 Private, loopback, link-local, and reserved IP ranges (RFC 1918, RFC 6598, IPv6 ULA) are blocked, unless `PP_APP_ENV` is `development`. On redirects, each hop's resolved IP and host are re-validated before following, preventing bypass via open redirectors.
+
+### Sealed URLs
+
+A sealed URL hides the source URL and fixes the transforms of a request in one token. It needs no signature. Use sealed URLs for new integrations.
+
+**Configure the key** (hex-encoded, 64 hex chars for AES-128 or 128 for AES-256):
+
+```ini
+# Generate a key
+openssl rand -hex 64
+
+PP_SEALED_URL_KEY=<hex-key>
+```
+
+While `PP_SEALED_URL_KEY` is set, previewproxy refuses each request that is not sealed and has no valid HMAC signature.
+
+**Seal a URL** using the built-in CLI helper:
+
+```bash
+previewproxy seal-url "https://cdn.example.com/photo.jpg" --transforms 480x480,webp [--key <hex-key>]
+# stdout: /480x480,webp/sealed/<token>
+```
+
+**Use sealed URLs in requests:**
+
+```bash
+# Path-style
+GET /480x480,webp/sealed/<token>
+
+# Query-style
+GET /proxy?sealed=<token>&w=480&h=480&format=webp
+```
+
+**Seal a URL in your own code** with AES-SIV (RFC 5297):
+
+- Associated data: one string, the canonical string of [HMAC Signing](#hmac-signing) without the final `:` and the image URL. Use an empty string for a request without transforms.
+- Plaintext: the source URL.
+- Token: the 16-byte tag and then the ciphertext, as URL-safe base64 without padding.
+
+A token with other transforms, or a changed token, gets a `403` response. The same URL and transforms always give the same token, so a CDN can cache the response. Logs show the token instead of the source URL.
 
 ### Source URL Encryption
 
