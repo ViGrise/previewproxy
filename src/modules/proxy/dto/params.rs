@@ -257,7 +257,7 @@ impl TransformParams {
   }
 
   /// The transforms in canonical form (excludes sig).
-  /// Alphabetically sorted by query-style key name.
+  /// Clients sign this string, so the order of the keys is part of the public contract.
   /// Free text is escaped, so one string describes exactly one request.
   pub fn canonical_transforms(&self) -> String {
     let mut parts: Vec<String> = Vec::new();

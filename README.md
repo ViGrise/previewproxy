@@ -176,7 +176,14 @@ Set `PP_HMAC_KEY` to require signed requests. The signature is computed as:
 HMAC-SHA256(key, canonical_string)
 ```
 
-where `canonical_string` is alphabetically sorted `key=value` pairs (excluding `sig`) joined by `&`, followed by `:` and the decoded image URL. Encode the result as URL-safe base64 (no padding) and pass it as the `sig` parameter. The `bg` parameter is an exception to the order: it comes directly after `wmt`.
+where `canonical_string` is the `key=value` pairs of the request joined by `&`, followed by `:` and the decoded image URL. Leave out `sig` and the parameters that the request does not set. The pairs have this order:
+
+```
+blur, bright, contrast, fit, flip, format, gif_af, gif_anim, grayscale, h, q, rotate, seek, w,
+wm, wm_opacity, wm_pos, wm_x, wm_y, wm_scale, wmt, bg, wmt_color, wmt_size, wmt_font
+```
+
+Encode the result as URL-safe base64 (no padding) and pass it as the `sig` parameter. Write `wm_opacity` and `wm_scale` with four decimals.
 
 In the values of `wm`, `wm_pos`, `wmt`, `wmt_color`, `wmt_font` and `bg`, percent-encode `%`, `&` and `:` (`%25`, `%26`, `%3A`) in the canonical string. Keep the `:` after the scheme of a `wm` URL. An encrypted source URL is signed in its decrypted form.
 
