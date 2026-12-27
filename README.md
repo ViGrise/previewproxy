@@ -278,6 +278,7 @@ PP_SOURCE_URL_ENCRYPTION_KEY=1eb5b0e971ad7f45324c1bb15c947cb207c43152fa5c6c7f35c
 **Encrypt a URL** using the built-in CLI helper:
 
 ```bash
+# The key comes from PP_SOURCE_URL_ENCRYPTION_KEY or from --key
 previewproxy encrypt-url "https://cdn.example.com/photo.jpg" [--key <hex-key>]
 # stdout: <encrypted-blob>  (pipe-friendly)
 # stderr: /enc/<encrypted-blob>  (ready-to-use path)
