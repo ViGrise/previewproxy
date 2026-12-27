@@ -74,6 +74,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.pull_request.labels.*.name, 'release-build')
     runs-on: ${{ matrix.os }}
     strategy:
+      # Every platform reports its own result.
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -147,7 +149,9 @@ jobs:
           }
           git -C C:/vcpkg checkout $env:VCPKG_COMMIT
           C:/vcpkg/bootstrap-vcpkg.bat -disableMetrics
-          vcpkg install dav1d libheif --triplet x64-windows-static-md
+          # The core feature decodes HEIC. The default features add the x265 encoder, whose
+          # GPL license would apply to the binary.
+          vcpkg install "libheif[core]" --triplet x64-windows-static-md
 
       - name: Build
         env:
