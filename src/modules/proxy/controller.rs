@@ -257,6 +257,10 @@ fn build_response(result: ProcessResult, cfg: &Config) -> Response {
         .unwrap_or_else(|_| "application/octet-stream".parse().unwrap());
       let mut headers = axum::http::HeaderMap::new();
       headers.insert(axum::http::header::CONTENT_TYPE, ct);
+      headers.insert(
+        header::CACHE_CONTROL,
+        format!("public, max-age={}", cfg.ttl).parse().unwrap(),
+      );
       headers.insert("x-cache", "MISS".parse().unwrap());
       secure_headers(&mut headers);
       let mapped =
@@ -273,7 +277,7 @@ fn build_cached_response(entry: CacheEntry, hit: CacheHit, cfg: &Config) -> Resp
     CacheHit::Miss => "MISS",
   };
   let content_length = entry.bytes.len();
-  let cache_control = format!("public, max-age={}", cfg.cache_disk_ttl_secs);
+  let cache_control = format!("public, max-age={}", cfg.ttl);
 
   let mut headers = HeaderMap::new();
   let ct_value = entry
@@ -788,6 +792,42 @@ mod concurrency_tests {
       resp.headers().get("x-cache").and_then(|v| v.to_str().ok()),
       Some("MISS")
     );
+  }
+
+  #[tokio::test]
+  async fn test_every_response_carries_the_configured_ttl() {
+    use http_body_util::BodyExt;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+      .respond_with(
+        ResponseTemplate::new(200)
+          .set_body_bytes(vec![1u8; 10])
+          .insert_header("content-type", "image/png"),
+      )
+      .mount(&server)
+      .await;
+    let base = make_state(256);
+    let mut cfg = (*base.cfg).clone();
+    cfg.ttl = 777;
+    let app = crate::modules::router(AppState {
+      cfg: Arc::new(cfg),
+      ..base
+    });
+
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+      let req = axum::http::Request::builder()
+        .uri(format!("/proxy?url={}", urlencoding::encode(&server.uri())))
+        .body(axum::body::Body::empty())
+        .unwrap();
+      let resp = app.clone().oneshot(req).await.unwrap();
+      assert_eq!(resp.headers()["cache-control"], "public, max-age=777");
+      seen.push(resp.headers()["x-cache"].to_str().unwrap().to_string());
+      let _ = resp.into_body().collect().await.unwrap();
+      tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(seen, ["MISS", "HIT-L1"]);
   }
 
   #[tokio::test]
