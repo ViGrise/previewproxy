@@ -14,7 +14,7 @@ pub struct Cli {
   pub port: u16,
 
   /// Environment: development or production
-  #[arg(short = 'E', long, env = "PP_APP_ENV", default_value = "development")]
+  #[arg(short = 'E', long, env = "PP_APP_ENV", default_value = "production")]
   pub env: String,
 
   /// General response TTL in seconds

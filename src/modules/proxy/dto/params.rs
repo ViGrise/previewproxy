@@ -237,6 +237,7 @@ impl TransformParams {
 
   /// Canonical string for HMAC and cache key (excludes sig).
   /// Alphabetically sorted by query-style key name.
+  /// Free text is escaped, so one string describes exactly one request.
   pub fn canonical_string(&self, url: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(v) = &self.blur {
@@ -291,13 +292,13 @@ impl TransformParams {
       parts.push(format!("w={v}"));
     }
     if let Some(v) = &self.wm {
-      parts.push(format!("wm={v}"));
+      parts.push(format!("wm={}", escape_source(v)));
     }
     if let Some(v) = self.wm_opacity {
       parts.push(format!("wm_opacity={:.4}", v));
     }
     if let Some(v) = &self.wm_pos {
-      parts.push(format!("wm_pos={v}"));
+      parts.push(format!("wm_pos={}", escape_free_text(v)));
     }
     if let Some(v) = self.wm_x {
       parts.push(format!("wm_x={v}"));
@@ -309,19 +310,19 @@ impl TransformParams {
       parts.push(format!("wm_scale={:.4}", v));
     }
     if let Some(v) = &self.wmt {
-      parts.push(format!("wmt={v}"));
+      parts.push(format!("wmt={}", escape_free_text(v)));
     }
     if let Some(v) = &self.bg {
-      parts.push(format!("bg={v}"));
+      parts.push(format!("bg={}", escape_free_text(v)));
     }
     if let Some(v) = &self.wmt_color {
-      parts.push(format!("wmt_color={v}"));
+      parts.push(format!("wmt_color={}", escape_free_text(v)));
     }
     if let Some(v) = self.wmt_size {
       parts.push(format!("wmt_size={v}"));
     }
     if let Some(v) = &self.wmt_font {
-      parts.push(format!("wmt_font={v}"));
+      parts.push(format!("wmt_font={}", escape_free_text(v)));
     }
     format!("{}:{}", parts.join("&"), url)
   }
@@ -362,6 +363,29 @@ impl TransformParams {
       || self.wmt.is_some()
       || self.gif_anim.is_some()
       || self.gif_af.is_some()
+  }
+}
+
+/// Percent-encodes the characters that separate the parts of a canonical string.
+fn escape_free_text(value: &str) -> String {
+  value
+    .replace('%', "%25")
+    .replace('&', "%26")
+    .replace(':', "%3A")
+}
+
+/// `escape_free_text` for a source URL, whose scheme stays readable.
+fn escape_source(url: &str) -> String {
+  match url.split_once(":/") {
+    Some((scheme, rest))
+      if !scheme.is_empty()
+        && scheme
+          .chars()
+          .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | '_')) =>
+    {
+      format!("{scheme}:/{}", escape_free_text(rest))
+    }
+    _ => escape_free_text(url),
   }
 }
 
@@ -948,6 +972,39 @@ mod tests {
     };
     let s = params.canonical_string("https://example.com/img.jpg");
     assert_eq!(s, "format=webp&w=300:https://example.com/img.jpg");
+  }
+
+  #[test]
+  fn test_canonical_string_describes_one_request() {
+    let with_text = |text: &str| TransformParams {
+      wmt: Some(text.to_string()),
+      ..Default::default()
+    };
+    // The text of one request must not read as the source or as a parameter of another.
+    assert_ne!(
+      with_text("a:https://b.example/x").canonical_string("https://c.example/y"),
+      with_text("a").canonical_string("https://b.example/x:https://c.example/y")
+    );
+    assert_ne!(
+      with_text("a&wmt_font=serif").canonical_string("https://c.example/y"),
+      TransformParams {
+        wmt_font: Some("serif".to_string()),
+        ..with_text("a")
+      }
+      .canonical_string("https://c.example/y")
+    );
+  }
+
+  #[test]
+  fn test_canonical_string_keeps_a_plain_watermark_url() {
+    let params = TransformParams {
+      wm: Some("https://example.com/logo.png".to_string()),
+      ..Default::default()
+    };
+    assert_eq!(
+      params.canonical_string("https://example.com/a.jpg"),
+      "wm=https://example.com/logo.png:https://example.com/a.jpg"
+    );
   }
 
   #[test]

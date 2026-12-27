@@ -11,7 +11,7 @@ impl OriginCache {
   pub fn new(cache_dir: &str, default_ttl_secs: u64) -> Self {
     let origin_dir = format!("{}/origin", cache_dir);
     Self {
-      disk: DiskCache::new(origin_dir, default_ttl_secs, None),
+      disk: DiskCache::new(origin_dir, default_ttl_secs),
     }
   }
 
@@ -24,10 +24,14 @@ impl OriginCache {
       Ok(Some(entry)) => Some(entry),
       Ok(None) => None,
       Err(e) => {
-        warn!(url = url, error = %e, "origin cache read error - treating as miss");
+        warn!(key = %Self::url_key(url), error = %e, "origin cache read error - treating as miss");
         None
       }
     }
+  }
+
+  pub fn disk(&self) -> &DiskCache {
+    &self.disk
   }
 
   pub async fn set(&self, url: &str, entry: CacheEntry, ttl_override: Option<u64>) {
@@ -37,7 +41,7 @@ impl OriginCache {
     }
     let key = Self::url_key(url);
     if let Err(e) = self.disk.set(&key, entry, ttl_override).await {
-      warn!(url = url, error = %e, "origin cache write error - ignoring");
+      warn!(key = %key, error = %e, "origin cache write error - ignoring");
     }
   }
 
@@ -67,10 +71,6 @@ impl OriginCache {
       });
     }
     None
-  }
-
-  pub async fn cleanup(&self) -> anyhow::Result<u64> {
-    self.disk.cleanup().await
   }
 }
 

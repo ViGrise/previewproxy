@@ -253,7 +253,7 @@ fn parse_preferred_formats(s: &str) -> Vec<String> {
 impl Configuration {
   pub fn new() -> Config {
     let env = env_var_opt("PP_APP_ENV")
-      .unwrap_or_else(|| "development".to_string())
+      .unwrap_or_else(|| "production".to_string())
       .parse::<Environment>()
       .expect("APP_ENV must be 'development' or 'production'");
     let app_port = env_var_u16("PP_PORT", 8080);
@@ -515,6 +515,16 @@ mod tests {
   use std::sync::Mutex;
   // Serialize all tests that mutate env vars to prevent cross-test pollution.
   static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+  #[test]
+  fn security_environment_is_production_unless_set() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    unsafe {
+      std::env::remove_var("PP_APP_ENV");
+    }
+    let cfg = super::Configuration::new();
+    assert_eq!(cfg.env, crate::common::config::Environment::Production);
+  }
 
   #[test]
   fn test_config_new() {

@@ -69,7 +69,12 @@ impl InflightMap {
   pub async fn wait(&self, key: &str) -> Option<Result<CacheEntry, ProxyError>> {
     let entry = self.map.get(key)?.clone();
     debug!(key = %key, "request coalesced - waiting for existing inflight entry");
-    entry.notify.notified().await;
+    // Listens before it reads the result, so a completion between the two still wakes it.
+    let mut completed = std::pin::pin!(entry.notify.notified());
+    completed.as_mut().enable();
+    if entry.result.lock().await.is_none() {
+      completed.await;
+    }
     let guard = entry.result.lock().await;
     guard
       .as_ref()

@@ -106,11 +106,11 @@ pub async fn extract_frame(
     return Err(ProxyError::VideoDecodeError);
   }
 
-  let img = image::ImageReader::new(Cursor::new(&output.stdout))
+  let mut reader = image::ImageReader::new(Cursor::new(&output.stdout))
     .with_guessed_format()
-    .map_err(|e| ProxyError::InternalError(e.to_string()))?
-    .decode()
-    .map_err(|_| ProxyError::VideoDecodeError)?;
+    .map_err(|e| ProxyError::InternalError(e.to_string()))?;
+  reader.limits(crate::modules::transform::ops::decode::image_limits());
+  let img = reader.decode().map_err(|_| ProxyError::VideoDecodeError)?;
 
   tracing::debug!(
     t_secs = t_secs,

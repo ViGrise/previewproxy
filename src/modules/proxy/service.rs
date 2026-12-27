@@ -12,10 +12,51 @@ use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tracing::Instrument;
 use url::Url;
+
+/// How long a client may take to accept the next part of a streamed source.
+const CLIENT_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Copies the body of `resp` to the client and to the cache writer. An error is
+/// returned and also goes to the cache writer, which then drops what it has.
+async fn tee_body(
+  resp: reqwest::Response,
+  client_tx: &mpsc::Sender<Bytes>,
+  cache_tx: &mpsc::Sender<Result<Bytes, ProxyError>>,
+  max_bytes: u64,
+) -> Result<(), ProxyError> {
+  use futures::StreamExt;
+  let fail = async |error: ProxyError| {
+    let _ = cache_tx.send(Err(error.clone())).await;
+    Err(error)
+  };
+  let mut body = resp.bytes_stream();
+  let mut forwarded = 0u64;
+  while let Some(chunk) = body.next().await {
+    let bytes = match chunk {
+      Ok(bytes) => bytes,
+      Err(e) => return fail(ProxyError::InternalError(e.to_string())).await,
+    };
+    forwarded = forwarded.saturating_add(bytes.len() as u64);
+    if forwarded > max_bytes {
+      return fail(ProxyError::SourceTooLarge).await;
+    }
+    if client_tx
+      .send_timeout(bytes.clone(), CLIENT_STALL_TIMEOUT)
+      .await
+      .is_err()
+    {
+      return fail(ProxyError::InternalError("client_disconnected".to_string())).await;
+    }
+    let _ = cache_tx.send(Ok(bytes)).await;
+  }
+  Ok(())
+}
 
 /// Per-request service that orchestrates allowlist checks, HMAC verification,
 /// cache lookup/storage, in-flight coalescing, fetching, and image transforms.
+#[derive(Clone)]
 pub struct ProxyService {
   fetcher: Arc<dyn Fetchable>,
   http_fetcher: Arc<crate::modules::proxy::sources::http::HttpFetcher>,
@@ -86,21 +127,45 @@ impl ProxyService {
     Ok(format!("{base}/{path}"))
   }
 
+  /// Runs a request to its end in a task of its own. A caller that stops waiting, such as a request
+  /// that timed out, leaves the work and its concurrency permit in place, so the permits always
+  /// count the work that is really going on.
+  pub async fn process(
+    &self,
+    params: TransformParams,
+    raw_url: String,
+    encrypted: bool,
+    permit: OwnedSemaphorePermit,
+    queued_at: Instant,
+  ) -> Result<ProcessResult, ProxyError> {
+    let service = self.clone();
+    tokio::spawn(
+      async move {
+        service
+          .run(params, raw_url, encrypted, permit, queued_at)
+          .await
+      }
+      .in_current_span(),
+    )
+    .await
+    .map_err(|e| ProxyError::InternalError(format!("request task: {e}")))?
+  }
+
   /// Full request pipeline:
   ///
-  /// 1. Allowlist check on image URL and watermark URL hosts
-  /// 2. HMAC signature verification (skipped when no key is configured)
+  /// 1. HMAC signature verification (skipped when no key is configured)
+  /// 2. Allowlist check on image URL and watermark URL hosts
   /// 3. Cache lookup (L1 then L2); returns immediately on hit
   /// 4. In-flight deduplication: wait on existing request for the same key
-  /// 5. **Streaming path** (HTTP source + no transforms): tee the upstream
+  /// 5. **Streaming path** (HTTP source, no transforms, no disallowed inputs): tee the upstream
   ///    response body directly to the client while writing to cache in the
-  ///    background; the concurrency permit is held inside the stream
+  ///    background; the concurrency permit is held until the download ends
   /// 6. **Buffered path**: fetch full source bytes, run the transform
   ///    pipeline, store the result in cache, return `ProcessResult::Cached`
   ///
   /// Video and PDF sources always take the buffered path, with or without
   /// requested transforms.
-  pub async fn process(
+  async fn run(
     &self,
     params: TransformParams,
     raw_url: String,
@@ -138,29 +203,47 @@ impl ProxyService {
       .observe(queued_at.elapsed().as_secs_f64());
 
     let image_url = self.resolve_url(&raw_url, encrypted)?;
+    // Encryption hides the origin from logs too, so they name an encrypted source by its blob.
+    let logged_url = if encrypted {
+      format!("enc/{raw_url}")
+    } else {
+      image_url.clone()
+    };
 
-    // 1. Allowlist check for image URL host (HTTP/HTTPS only)
+    // 1. Compute canonical once
+    let canonical = params.canonical_string(&image_url);
+
+    // 2. HMAC check: if self.hmac_key is Some, verify params.sig against canonical_string
+    if let Some(key) = &self.hmac_key {
+      match &params.sig {
+        None => {
+          tracing::info!(url = logged_url.as_str(), "HMAC check: missing signature");
+          return Err(ProxyError::InvalidSignature);
+        }
+        Some(sig) if !hmac::verify(key, &canonical, sig) => {
+          tracing::info!(url = logged_url.as_str(), "HMAC check: invalid signature");
+          return Err(ProxyError::InvalidSignature);
+        }
+        _ => {
+          tracing::info!(url = logged_url.as_str(), "HMAC check: signature valid");
+        }
+      }
+    }
+
+    // 3. Allowlist check for image URL host (HTTP/HTTPS only)
     if image_url.starts_with("http://") || image_url.starts_with("https://") {
       let image_host = Url::parse(&image_url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
         .unwrap_or_default();
       if !self.allowlist.is_allowed(&image_host) {
-        tracing::info!(
-          url = image_url.as_str(),
-          host = image_host.as_str(),
-          "allowlist: host denied"
-        );
+        tracing::info!(url = logged_url.as_str(), "allowlist: host denied");
         return Err(ProxyError::HostNotAllowed);
       }
-      tracing::info!(
-        url = image_url.as_str(),
-        host = image_host.as_str(),
-        "allowlist: host allowed"
-      );
+      tracing::info!(url = logged_url.as_str(), "allowlist: host allowed");
     }
 
-    // 2. Allowlist check for watermark URL host (HTTP/HTTPS only)
+    // 4. Allowlist check for watermark URL host (HTTP/HTTPS only)
     if let Some(wm_url) = &params.wm
       && (wm_url.starts_with("http://") || wm_url.starts_with("https://"))
     {
@@ -170,26 +253,6 @@ impl ProxyService {
         .unwrap_or_default();
       if !self.allowlist.is_allowed(&wm_host) {
         return Err(ProxyError::HostNotAllowed);
-      }
-    }
-
-    // 3. Compute canonical once
-    let canonical = params.canonical_string(&image_url);
-
-    // 4. HMAC check: if self.hmac_key is Some, verify params.sig against canonical_string
-    if let Some(key) = &self.hmac_key {
-      match &params.sig {
-        None => {
-          tracing::info!(url = image_url.as_str(), "HMAC check: missing signature");
-          return Err(ProxyError::InvalidSignature);
-        }
-        Some(sig) if !hmac::verify(key, &canonical, sig) => {
-          tracing::info!(url = image_url.as_str(), "HMAC check: invalid signature");
-          return Err(ProxyError::InvalidSignature);
-        }
-        _ => {
-          tracing::info!(url = image_url.as_str(), "HMAC check: signature valid");
-        }
       }
     }
 
@@ -203,16 +266,16 @@ impl ProxyService {
         CacheHit::L2 => "L2",
         CacheHit::Miss => "MISS",
       };
-      tracing::info!(url = image_url.as_str(), cache_hit = tier, "cache hit");
+      tracing::info!(url = logged_url.as_str(), cache_hit = tier, "cache hit");
       return Ok(ProcessResult::Cached(entry, hit));
     }
-    tracing::info!(url = image_url.as_str(), cache_hit = "MISS", "cache miss");
+    tracing::info!(url = logged_url.as_str(), cache_hit = "MISS", "cache miss");
 
     // 6. Singleflight: check if already inflight, or start one
     if self.cache.inflight().is_inflight(&prelim_key)
       && let Some(result) = self.cache.inflight().wait(&prelim_key).await
     {
-      tracing::info!(url = image_url.as_str(), "joined inflight request");
+      tracing::info!(url = logged_url.as_str(), "joined inflight request");
       return result.map(|entry| ProcessResult::Cached(entry, CacheHit::Miss));
     }
     let guard = self.cache.inflight().start(prelim_key.clone());
@@ -221,7 +284,9 @@ impl ProxyService {
     let is_http = image_url.starts_with("http://") || image_url.starts_with("https://");
     let needs_best = params.format.as_deref() == Some("best")
       || (params.format.is_none() && self.best_format.by_default);
-    if is_http && !params.has_transforms() && !needs_best {
+    // The check of disallowed inputs reads the bytes, so it needs the whole source.
+    let streams = is_http && !params.has_transforms() && !needs_best;
+    if streams && self.input_disallow.is_empty() {
       let resp = match self.http_fetcher.fetch_streaming(&image_url).await {
         Ok(r) => r,
         Err(e) => {
@@ -247,53 +312,25 @@ impl ProxyService {
         .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
         .unwrap_or_default();
 
-      if let Err(e) = self.check_input_disallow(&content_type) {
-        guard.complete(Err(e.clone()));
-        return Err(e);
-      }
-
       if content_type.starts_with("video/") || content_type == "application/pdf" {
         drop(resp);
         // fall through to buffered path
       } else if content_type.starts_with("image/") {
         let origin_ttl = crate::modules::cache::origin::OriginCache::extract_ttl(resp.headers());
         let image_url_bg = image_url.clone();
-        let (client_tx, client_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        let (client_tx, client_rx) = mpsc::channel::<Bytes>(8);
+        let (copied_tx, copied_rx) = tokio::sync::oneshot::channel::<Result<(), ProxyError>>();
         let (cache_tx, mut cache_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
 
         let max_bytes = self.max_source_bytes;
-        // Tee task: drives reqwest body -> both channels, bounded by max_bytes
+        // Tee task: drives reqwest body -> both channels, bounded by max_bytes. It holds the permit
+        // while the source downloads; a client that stops reading ends the download.
         tokio::spawn(async move {
-          use futures::StreamExt;
-          let mut s = resp.bytes_stream();
-          let mut forwarded = 0u64;
-          while let Some(chunk) = s.next().await {
-            match chunk {
-              Ok(b) => {
-                forwarded = forwarded.saturating_add(b.len() as u64);
-                if forwarded > max_bytes {
-                  let _ = client_tx.send(Err(ProxyError::SourceTooLarge)).await;
-                  let _ = cache_tx.send(Err(ProxyError::SourceTooLarge)).await;
-                  return;
-                }
-                if client_tx.send(Ok(b.clone())).await.is_err() {
-                  let _ = cache_tx
-                    .send(Err(ProxyError::InternalError(
-                      "client_disconnected".to_string(),
-                    )))
-                    .await;
-                  return;
-                }
-                let _ = cache_tx.send(Ok(b)).await;
-              }
-              Err(e) => {
-                let pe = ProxyError::InternalError(e.to_string());
-                let _ = client_tx.send(Err(pe.clone())).await;
-                let _ = cache_tx.send(Err(pe)).await;
-                return;
-              }
-            }
-          }
+          let copied = tee_body(resp, &client_tx, &cache_tx, max_bytes).await;
+          drop(permit);
+          let _ = copied_tx.send(copied);
+          drop(client_tx);
+          drop(cache_tx);
         });
 
         // Cache writer task: accumulates, writes on clean close, discards on error
@@ -334,8 +371,16 @@ impl ProxyService {
           }
         });
 
-        let stream = futures::stream::unfold((client_rx, permit), |(mut rx, permit)| async move {
-          rx.recv().await.map(|b| (b, (rx, permit)))
+        // A download that stopped early ends in an error, so the client does not take the part it
+        // got for the whole source.
+        let stream = futures::stream::unfold(Some((client_rx, copied_rx)), |state| async move {
+          let (mut rx, copied) = state?;
+          if let Some(bytes) = rx.recv().await {
+            return Some((Ok(bytes), Some((rx, copied))));
+          }
+          let interrupted = ProxyError::InternalError("download interrupted".to_string());
+          let error = copied.await.unwrap_or(Err(interrupted)).err()?;
+          Some((Err(error), None))
         });
 
         return Ok(ProcessResult::Stream {
@@ -359,13 +404,13 @@ impl ProxyService {
     };
 
     // 7. Fetch (or restore from origin cache)
-    tracing::info!(url = image_url.as_str(), "fetch start");
+    tracing::info!(url = logged_url.as_str(), "fetch start");
     let download_start = Instant::now();
 
     let (mut src_bytes, mut src_ct) = if let Some(origin_entry) = origin_entry_opt {
       origin_hit = true;
       tracing::info!(
-        url = image_url.as_str(),
+        url = logged_url.as_str(),
         bytes = origin_entry.bytes.len(),
         "origin cache hit - skipping fetch"
       );
@@ -400,7 +445,7 @@ impl ProxyService {
       match fetch_result {
         Ok(v) => {
           tracing::info!(
-            url = image_url.as_str(),
+            url = logged_url.as_str(),
             bytes = v.0.len(),
             content_type = v.1.as_deref().unwrap_or(""),
             "fetch complete"
@@ -438,6 +483,12 @@ impl ProxyService {
       .metrics
       .buffer_size_bytes
       .observe(src_bytes.len() as f64);
+
+    // The label comes from the source, so the content itself decides as well.
+    if let Err(e) = self.check_input_content(&src_bytes) {
+      guard.complete(Err(e.clone()));
+      return Err(e);
+    }
 
     // 8. Video interception (extract first/seeked frame and continue as PNG)
     let is_video = src_ct
@@ -505,10 +556,7 @@ impl ProxyService {
       }
     }
 
-    // Input disallow check on buffered path.
-    // Note: if the fetcher returns no content-type (src_ct is None), this check is skipped.
-    // Magic-byte-only sources (e.g. S3 objects without a content-type header) bypass
-    // INPUT_DISALLOW_LIST. This is a known limitation.
+    // Input disallow check of the declared content type.
     if let Some(ref ct) = src_ct
       && let Err(e) = self.check_input_disallow(ct)
     {
@@ -524,7 +572,7 @@ impl ProxyService {
     let run_pipeline_flag = params.has_transforms() || is_pdf || needs_best;
     if run_pipeline_flag {
       tracing::info!(
-        url = image_url.as_str(),
+        url = logged_url.as_str(),
         bytes = src_bytes.len(),
         content_type = src_ct.as_deref().unwrap_or(""),
         "transform pipeline start"
@@ -570,7 +618,7 @@ impl ProxyService {
         .observe(pipeline_elapsed);
       if let Ok(ref entry) = result {
         tracing::info!(
-          url = image_url.as_str(),
+          url = logged_url.as_str(),
           bytes = entry.bytes.len(),
           content_type = entry.content_type.as_str(),
           "transform pipeline complete"
@@ -605,6 +653,21 @@ impl ProxyService {
 
     // 13. Return Ok(ProcessResult::Cached(entry, CacheHit::Miss))
     Ok(ProcessResult::Cached(entry, CacheHit::Miss))
+  }
+
+  /// Checks the format that the magic bytes show against the input disallow list.
+  fn check_input_content(&self, bytes: &[u8]) -> Result<(), ProxyError> {
+    use crate::common::config::DisallowedInput;
+    if self.input_disallow.is_empty() {
+      return Ok(());
+    }
+    if infer::is_video(bytes) && self.input_disallow.contains(&DisallowedInput::Video) {
+      return Err(ProxyError::TransformDisabled("video".to_string()));
+    }
+    match resolve_content_type(None, bytes) {
+      Ok(content_type) => self.check_input_disallow(&content_type),
+      Err(_) => Ok(()),
+    }
   }
 
   /// Check if a content-type is in the input disallow list.
@@ -1157,12 +1220,12 @@ mod streaming_tests {
     Mock::given(method("GET"))
       .respond_with(
         ResponseTemplate::new(200)
-          .set_body_bytes(vec![1u8; 100])
+          .set_body_bytes(vec![1u8; 8_000_000])
           .insert_header("content-type", "image/png"),
       )
       .mount(&server)
       .await;
-    let (svc, cache) = make_svc(1_000_000);
+    let (svc, cache) = make_svc(20_000_000);
     let url = server.uri();
     let result = svc
       .process(
@@ -1270,6 +1333,101 @@ mod streaming_tests {
       matches!(result, Err(ProxyError::TransformDisabled(_))),
       "expected TransformDisabled for disallowed PNG in streaming path, got: {result:?}"
     );
+  }
+
+  #[tokio::test]
+  async fn test_input_disallowed_by_content_under_another_label() {
+    use crate::common::config::DisallowedInput;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+      .respond_with(
+        ResponseTemplate::new(200)
+          .set_body_bytes(b"II*\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec())
+          .insert_header("content-type", "image/png"),
+      )
+      .mount(&server)
+      .await;
+
+    let (mut svc, _cache) = make_svc(1_000_000);
+    svc.input_disallow.insert(DisallowedInput::Tiff);
+    let result = svc
+      .process(
+        TransformParams::default(),
+        format!("{}/img.png", server.uri()),
+        false,
+        permit(),
+        std::time::Instant::now(),
+      )
+      .await;
+    assert!(matches!(result, Err(ProxyError::TransformDisabled(_))));
+  }
+
+  #[tokio::test]
+  async fn test_permit_stays_taken_after_the_caller_gives_up() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+      .respond_with(
+        ResponseTemplate::new(200)
+          .set_body_bytes(vec![1u8; 50])
+          .insert_header("content-type", "image/png")
+          .set_delay(std::time::Duration::from_millis(600)),
+      )
+      .mount(&server)
+      .await;
+
+    let (svc, _cache) = make_svc(1_000_000);
+    let permits = Arc::new(Semaphore::new(1));
+    let request = svc.process(
+      TransformParams {
+        w: Some(10),
+        ..Default::default()
+      },
+      format!("{}/img.png", server.uri()),
+      false,
+      permits.clone().try_acquire_owned().unwrap(),
+      std::time::Instant::now(),
+    );
+    let gave_up = tokio::time::timeout(std::time::Duration::from_millis(100), request).await;
+    assert!(gave_up.is_err());
+    assert_eq!(permits.available_permits(), 0);
+
+    let released = tokio::time::timeout(std::time::Duration::from_secs(5), permits.acquire()).await;
+    assert!(released.is_ok(), "the permit returns when the work ends");
+  }
+
+  #[tokio::test]
+  async fn test_client_that_stops_reading_releases_the_permit() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+      .respond_with(
+        ResponseTemplate::new(200)
+          .set_body_bytes(vec![1u8; 8_000_000])
+          .insert_header("content-type", "image/png"),
+      )
+      .mount(&server)
+      .await;
+
+    let (svc, _cache) = make_svc(20_000_000);
+    let permits = Arc::new(Semaphore::new(1));
+    let result = svc
+      .process(
+        TransformParams::default(),
+        format!("{}/img.png", server.uri()),
+        false,
+        permits.clone().try_acquire_owned().unwrap(),
+        std::time::Instant::now(),
+      )
+      .await
+      .unwrap();
+    let released = tokio::time::timeout(CLIENT_STALL_TIMEOUT * 2, permits.acquire()).await;
+    assert!(released.is_ok());
+
+    let ProcessResult::Stream { body, .. } = result else {
+      panic!("expected a stream");
+    };
+    let parts: Vec<_> = body.collect().await;
+    assert!(matches!(parts.last(), Some(Err(_))), "a cut body must fail");
   }
 
   #[tokio::test]
