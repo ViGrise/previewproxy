@@ -10,8 +10,8 @@ pub enum Commands {
   EncryptUrl {
     /// The source URL to encrypt
     url: String,
-    /// Hex-encoded AES key (16, 24, or 32 bytes) [env: SOURCE_URL_ENCRYPTION_KEY]
-    #[arg(long, env = "SOURCE_URL_ENCRYPTION_KEY")]
+    /// Hex-encoded AES key (16, 24, or 32 bytes)
+    #[arg(long, env = "PP_SOURCE_URL_ENCRYPTION_KEY")]
     key: String,
   },
   /// Seal a source URL and its transforms into a request path
