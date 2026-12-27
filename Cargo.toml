@@ -55,7 +55,7 @@ ravif = "0.13"
 bytemuck = { version = "1", features = ["derive"] }
 resvg = "0.48"
 psd = "0.3"
-jxl-oxide = "0.12"
+jixel = "0.6"
 libheif-rs = { version = "3.0", default-features = false, features = ["v1_17"] }
 pdfium-render = "0.9.4"
 tempfile = "3"
@@ -81,12 +81,6 @@ url = "2"
 httpdate = "1"
 semver = "1"
 prometheus = { version = "0.14", features = ["process"] }
-
-[target.'cfg(not(target_os = "windows"))'.dependencies]
-jpegxl-rs = { version = "0.15", features = ["vendored"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-jpegxl-rs = { version = "0.15" }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

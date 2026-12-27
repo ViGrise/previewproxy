@@ -13,7 +13,6 @@ RUN apt-get update -y \
   nasm \
   libdav1d-dev \
   libheif-dev \
-  libjxl-dev \
   && apt-get clean -y \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=planner /app/recipe.json recipe.json

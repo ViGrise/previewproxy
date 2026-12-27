@@ -11,9 +11,6 @@ allow = [
   "Unlicense", "CDLA-Permissive-2.0",
 ]
 exceptions = [
-  # The JPEG XL encoder. A binary that links it is distributed under the GPL.
-  { crate = "jpegxl-rs", allow = ["GPL-3.0-or-later"] },
-  { crate = "jpegxl-sys", allow = ["GPL-3.0-or-later"] },
   # Compiled only for fuzz targets.
   { crate = "libfuzzer-sys", allow = ["NCSA"] },
 ]

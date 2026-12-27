@@ -290,16 +290,15 @@ GET /proxy?url=mycdn:/photos/dog.jpg&w=300
 **Build-time native libs**
 
 - `libheif` - HEIF/HEIC image support
-- `libjxl` - JPEG XL support
-- `libdav1d` - AV1 decoder (used by libheif/libjxl)
+- `libdav1d` - AV1 decoder (used by libheif)
 - `pkg-config`, `cmake`, `nasm` - build toolchain
 
 ```shell
 # Ubuntu / Debian
-sudo apt install ffmpeg pkg-config cmake nasm libheif-dev libjxl-dev libdav1d-dev
+sudo apt install ffmpeg pkg-config cmake nasm libheif-dev libdav1d-dev
 
 # macOS
-brew install ffmpeg pkg-config cmake nasm libheif jpeg-xl dav1d
+brew install ffmpeg pkg-config cmake nasm libheif dav1d
 ```
 
 ### Commands
