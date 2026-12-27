@@ -72,8 +72,10 @@ ipnet = "2"
 futures = "0.3"
 bytes = "1"
 async-trait = "0.1"
-aws-sdk-s3 = "1"
-aws-config = "1"
+aws-sdk-s3 = { version = "1", default-features = false, features = [
+  "default-https-client",
+  "rt-tokio",
+] }
 urlencoding = "2"
 url = "2"
 httpdate = "1"
