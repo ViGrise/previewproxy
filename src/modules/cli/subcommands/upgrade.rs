@@ -102,6 +102,12 @@ pub async fn run_upgrade() -> Result<()> {
   use std::io::Write;
   use std::time::Duration;
 
+  if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    anyhow::bail!(
+      "releases have no binary for macOS on Intel; use the Docker image or build from source"
+    );
+  }
+
   let exe = std::env::current_exe()?.canonicalize()?;
   let exe_dir = exe
     .parent()
