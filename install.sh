@@ -21,6 +21,17 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 
+if [ "$OS-$ARCH" = "darwin-x86_64" ]; then
+  case "$VERSION" in
+    v1.[0-8].*) ;;
+    *)
+      echo "Releases after v1.8.0 have no binary for macOS on Intel." >&2
+      echo "Use the Docker image, build from source, or set VERSION=v1.8.0." >&2
+      exit 1
+      ;;
+  esac
+fi
+
 ARTIFACT="${BIN_NAME}-${OS}-${ARCH}"
 if [ "$VERSION" = "latest" ]; then
   URL_BASE="https://github.com/${REPO}/releases/latest/download"

@@ -105,6 +105,8 @@ Installs to `/usr/local/bin`. When the release publishes `SHA256SUMS`, the scrip
 | `INSTALL_DIR` | `/usr/local/bin` | Destination directory      |
 | `VERSION`     | `latest`         | Release tag, e.g. `v1.0.0` |
 
+For macOS on Intel, v1.8.0 is the last release with a binary. Use the Docker image or build from source for later versions.
+
 ### Windows
 
 ```powershell
@@ -362,6 +364,10 @@ cargo fmt
 # Lint
 cargo clippy
 ```
+
+### Release builds
+
+Releases build binaries for Linux, macOS on Apple Silicon, and Windows. To build them all from a pull request without a release, add the `release-build` label to it.
 
 ## Contributing
 

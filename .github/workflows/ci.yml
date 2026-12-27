@@ -4,8 +4,10 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  # The release-build label makes a pull request build every release binary without publishing.
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -69,9 +71,11 @@ jobs:
   build-binaries:
     name: Build - ${{ matrix.target }}
     needs: [test, dependencies]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.pull_request.labels.*.name, 'release-build')
     runs-on: ${{ matrix.os }}
     strategy:
+      # Every platform reports its own result.
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -81,10 +85,6 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: previewproxy-linux-arm64
-            ext: ""
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact: previewproxy-darwin-x86_64
             ext: ""
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -124,7 +124,7 @@ jobs:
 
       - name: Install native dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install pkg-config cmake nasm dav1d libheif
+        run: brew install pkg-config cmake nasm libheif
 
       # The vcpkg preinstalled on windows-latest lags behind upstream. Pin vcpkg so
       # the libraries come out the same on every run, whatever the runner image
@@ -145,7 +145,9 @@ jobs:
           }
           git -C C:/vcpkg checkout $env:VCPKG_COMMIT
           C:/vcpkg/bootstrap-vcpkg.bat -disableMetrics
-          vcpkg install dav1d libheif --triplet x64-windows-static-md
+          # The core feature decodes HEIC. The default features add the x265 encoder, whose
+          # GPL license would apply to the binary.
+          vcpkg install "libheif[core]" --triplet x64-windows-static-md
 
       - name: Build
         env:
