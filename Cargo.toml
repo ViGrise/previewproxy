@@ -51,6 +51,7 @@ image = { version = "0.25", features = [
   "avif",
 ] }
 ab_glyph = "0.2"
+moxcms = "0.8"
 ravif = "0.13"
 bytemuck = { version = "1", features = ["derive"] }
 resvg = "0.48"
