@@ -24,7 +24,7 @@ pub struct TransformParams {
   pub w: Option<u32>,
   /// Output height in pixels (max 8192).
   pub h: Option<u32>,
-  /// Resize mode: `contain`, `cover`, or `crop`.
+  /// Resize mode: `contain`, `cover`, `crop`, or `scale-down`.
   pub fit: Option<String>,
   /// Output format: `webp`, `jpeg`, `png`, `avif`, `gif`, `bmp`, `tiff`, `ico`, `jxl`.
   pub format: Option<String>,
@@ -602,7 +602,7 @@ fn parse_options(opts: &str) -> Result<TransformParams, ProxyError> {
       continue;
     }
     match token {
-      "contain" | "cover" | "crop" => {
+      "contain" | "cover" | "crop" | "scale-down" => {
         p.fit = Some(token.to_string());
       }
       "webp" | "jpeg" | "png" | "avif" | "gif" | "bmp" | "tiff" | "ico" | "jxl" => {
@@ -659,7 +659,7 @@ fn parse_options(opts: &str) -> Result<TransformParams, ProxyError> {
             )
           }
           "fit" => match val {
-            "contain" | "cover" | "crop" => p.fit = Some(val.to_string()),
+            "contain" | "cover" | "crop" | "scale-down" => p.fit = Some(val.to_string()),
             _ => {
               return Err(ProxyError::InvalidParams(format!("invalid fit: {val}")));
             }
@@ -813,7 +813,7 @@ pub fn from_query(
   parse_field!(contrast, "contrast", i32);
   if let Some(fit) = query.get("fit") {
     match fit.as_str() {
-      "contain" | "cover" | "crop" => p.fit = Some(fit.clone()),
+      "contain" | "cover" | "crop" | "scale-down" => p.fit = Some(fit.clone()),
       _ => return Err(ProxyError::InvalidParams(format!("invalid fit: {fit}"))),
     }
   }
@@ -1824,7 +1824,7 @@ mod tests {
 
   #[test]
   fn parity_fit() {
-    for fit in ["contain", "cover", "crop"] {
+    for fit in ["contain", "cover", "crop", "scale-down"] {
       let path = p(&format!("{fit}/https://example.com/img.jpg"));
       let query = q(&[("fit", fit)]);
       assert_eq!(path.fit, query.fit, "fit={fit}");
