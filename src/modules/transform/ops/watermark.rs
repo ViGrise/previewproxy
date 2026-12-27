@@ -136,13 +136,7 @@ fn apply_image_watermark(
   let base_h = base.height();
 
   tracing::trace!("Decoding watermark image data");
-  let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-    .with_guessed_format()
-    .map_err(|e| ProxyError::InternalError(e.to_string()))?;
-  reader.limits(super::decode::image_limits());
-  let wm_src = reader
-    .decode()
-    .map_err(|e| ProxyError::InternalError(e.to_string()))?;
+  let wm_src = super::decode::decode_via_image_crate(bytes)?;
 
   // Scale watermark
   let wm_resized = if scale > 0.0 {

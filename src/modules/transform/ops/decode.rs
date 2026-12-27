@@ -19,15 +19,24 @@ pub fn dispatch(mime: &str, bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
   }
 }
 
-fn decode_via_image_crate(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
+pub(super) fn decode_via_image_crate(bytes: &[u8]) -> Result<DynamicImage, ProxyError> {
+  use image::ImageDecoder;
+
   tracing::trace!("Decoding image using the image crate");
   let mut reader = image::ImageReader::new(Cursor::new(bytes))
     .with_guessed_format()
     .map_err(|e| ProxyError::InternalError(e.to_string()))?;
   reader.limits(image_limits());
-  reader
-    .decode()
-    .map_err(|e| ProxyError::InternalError(e.to_string()))
+  let failed = |e: image::ImageError| ProxyError::InternalError(e.to_string());
+  let mut decoder = reader.into_decoder().map_err(failed)?;
+  let mut limits = image_limits();
+  limits.reserve(decoder.total_bytes()).map_err(failed)?;
+  decoder.set_limits(limits).map_err(failed)?;
+  // The output carries no EXIF data, so the pixels take the orientation that EXIF asks for.
+  let orientation = decoder.orientation().map_err(failed)?;
+  let mut img = DynamicImage::from_decoder(decoder).map_err(failed)?;
+  img.apply_orientation(orientation);
+  Ok(img)
 }
 
 pub(crate) fn image_limits() -> image::Limits {
@@ -337,5 +346,26 @@ mod tests {
       decode_psd(&header),
       Err(ProxyError::SourceTooLarge)
     ));
+  }
+
+  #[test]
+  fn test_exif_orientation_is_applied() {
+    use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
+    // Left half red and right half blue. Orientation 6 asks for a clockwise quarter turn.
+    let stored = image::RgbImage::from_fn(32, 16, |x, _| {
+      image::Rgb(if x < 16 { [255, 0, 0] } else { [0, 0, 255] })
+    });
+    let exif = b"II*\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00";
+    let mut bytes = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 95);
+    encoder.set_exif_metadata(exif.to_vec()).unwrap();
+    encoder
+      .write_image(&stored, 32, 16, image::ExtendedColorType::Rgb8)
+      .unwrap();
+
+    let shown = dispatch("image/jpeg", &bytes).unwrap().to_rgb8();
+    assert_eq!(shown.dimensions(), (16, 32));
+    assert!(shown.get_pixel(8, 4)[0] > 200, "red is at the top");
+    assert!(shown.get_pixel(8, 28)[2] > 200, "blue is at the bottom");
   }
 }
